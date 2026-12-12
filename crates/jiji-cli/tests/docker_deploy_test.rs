@@ -70,3 +70,55 @@ fn deploy_routes_real_traffic_through_proxy() {
         String::from_utf8_lossy(&teardown.stderr),
     );
 }
+
+/// The domain comes from `.env`, then changes or disappears before the routes are removed.
+#[test]
+fn proxy_host_variable_routes_traffic_and_cleans_up_after_it_changes() {
+    if docker_support::skip_unless_enabled() {
+        return;
+    }
+
+    docker_support::wait_for_vm1_ready(Duration::from_secs(60));
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let config_path =
+        docker_support::write_config_with_proxied_web_service(dir.path(), "jijidockerhostvar");
+    let config = std::fs::read_to_string(&config_path)
+        .expect("read config")
+        .replace(docker_support::PROXY_TEST_HOST, "DOMAIN_WEB");
+    std::fs::write(&config_path, config).expect("write config");
+    let env_path = dir.path().join(".env");
+    let set_domain = |domain: &str| {
+        std::fs::write(&env_path, format!("DOMAIN_WEB={domain}\n")).expect("write .env");
+    };
+    let run = |args: &[&str]| {
+        let output = docker_support::run_jiji(&config_path, args);
+        assert!(
+            output.status.success(),
+            "jiji {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let removed_line = format!("proxy route '{}': removed", docker_support::PROXY_TEST_HOST);
+
+    set_domain(docker_support::PROXY_TEST_HOST);
+    run(&["server", "setup", "-y"]);
+    run(&["deploy", "-y"]);
+    docker_support::wait_for_http_ok(
+        docker_support::PROXY_TEST_HOST,
+        "/",
+        Duration::from_secs(30),
+    );
+
+    set_domain("changed.jiji.test");
+    let removed = run(&["service", "remove", "-y", "-S", "web"]);
+    assert!(removed.contains(&removed_line), "{removed}");
+
+    set_domain(docker_support::PROXY_TEST_HOST);
+    run(&["deploy", "-y"]);
+    std::fs::remove_file(&env_path).expect("remove .env");
+    let torn_down = run(&["server", "teardown", "-y"]);
+    assert!(torn_down.contains(&removed_line), "{torn_down}");
+}

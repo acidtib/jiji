@@ -39,10 +39,11 @@ pub async fn run(
         anyhow::anyhow!("`jiji service scale` requires -S/--services to select exactly one service")
     })?;
     let start = std::env::current_dir()?;
-    let (config, path) = crate::config_loading::load_config_for_ssh(
+    let (config, path) = crate::config_loading::load_config_for_routes(
         environment,
         config_file.map(std::path::Path::new),
         &start,
+        services,
     )
     .await?;
     let validation = validate_config(&config);

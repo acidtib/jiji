@@ -349,11 +349,17 @@ ssh:
 #
 # External Secret Adapters:
 # With `secrets:` set, secret values come from the adapter instead of the
-# .env file, which is not read at all. Every ALL_CAPS reference resolves
-# through it: environment.secrets, build.secrets and build.args, an ALL_CAPS
-# builder.registry.password, servers.*.host, ssh.keys / servers.*.keys, and
-# proxy.ssl certificate_pem / private_key_pem. --host-env still fills names
-# the adapter does not have. `secrets_path` cannot be combined with `secrets:`.
+# .env file, which is not read at all. --host-env still fills names the
+# adapter does not have. `secrets_path` cannot be combined with `secrets:`.
+#
+# Where ALL_CAPS Names Resolve:
+# Only these fields read an ALL_CAPS value from .env or the adapter. Every
+# other field uses the value as written.
+#   - environment.secrets, build.secrets, build.args
+#   - builder.registry.password
+#   - servers.*.host, ssh.keys, servers.*.keys
+#   - proxy.hosts, proxy.targets[].hosts
+#   - proxy.ssl certificate_pem / private_key_pem
 #
 # Supported adapters: doppler
 #
@@ -507,7 +513,10 @@ services:
     #   # ssl:                                 # Option C: Custom certificates from secrets
     #   #   certificate_pem: CERTIFICATE_PEM  #   env var name containing the certificate PEM
     #   #   private_key_pem: PRIVATE_KEY_PEM  #   env var name containing the private key PEM
-    #   hosts:                                 # One or more domains pointing to this target
+    #   hosts:                                 # One or more domains pointing to this target.
+    #                                          #   An ALL_CAPS entry such as DOMAIN_WEB reads
+    #                                          #   one domain from .env or the secrets adapter;
+    #                                          #   write literal hostnames in lowercase
     #     - web.myproject.example.com
     #   #   - www.myproject.example.com
     #   #   - myproject.example.com

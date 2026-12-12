@@ -751,3 +751,56 @@ async fn services_flag_is_rejected_before_any_ssh_command() {
         "expected zero SSH commands: {received:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn teardown_removes_live_routes_without_the_proxy_host_variable() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let with_proxy = |addr: SocketAddr| {
+        config_yaml(addr, &key_path, "docker").replace(
+            "    servers: [app]\n",
+            "    servers: [app]\n    proxy: { port: 3000, hosts: [DOMAIN_WEB] }\n",
+        )
+    };
+    let placeholder: SocketAddr = "127.0.0.1:22".parse().expect("address");
+    let config: jiji_config::Config =
+        serde_yaml::from_str(&with_proxy(placeholder)).expect("parse config");
+    assert!(config.services["web"].proxy.is_some());
+    let plan = jiji_network::NetworkPlanner::new()
+        .plan(&config)
+        .expect("plan");
+    let dns = plan.servers["app"].dns_address;
+    let responses = HashMap::from([
+        (
+            inspect_status_command("docker", "jiji-proxy"),
+            success("running\n"),
+        ),
+        (
+            "docker exec jiji-proxy jiji-proxy route list".to_string(),
+            success(&format!(
+                r#"[{{"host":"web.example.com","path_prefix":null,"dns_server":"{dns}:53","name":"demo-web.jiji"}},
+                    {{"host":"shop.example.com","path_prefix":null,"dns_server":"192.0.2.1:53","name":"shop-web.jiji"}}]"#
+            )),
+        ),
+        (
+            "docker exec jiji-proxy jiji-proxy tcp-route list".to_string(),
+            success("[]"),
+        ),
+    ]);
+    let (harness, addr) = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let config_path = write_config_str(dir.path(), &with_proxy(addr));
+
+    let output = run_jiji_teardown(&config_path, &["-y"]);
+    assert!(
+        output.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let received = harness.received.lock().unwrap().clone();
+    let removed: Vec<&str> = received
+        .iter()
+        .filter_map(|command| command.split("route remove --host=").nth(1))
+        .collect();
+    assert_eq!(removed, ["web.example.com"]);
+}
