@@ -87,11 +87,39 @@ fn recreation_conflict(running_image: &str) -> String {
     )
 }
 
+/// What `ensure_container` left behind.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProxyContainer {
+    Ready,
+    /// Another process holds the host lease and is replacing the container.
+    Busy,
+    /// Running, but another agent keeps putting a different version back.
+    Conflict(String),
+}
+
+/// A project agent's own pass over the shared proxy, for hosts without a host agent.
 pub async fn reconcile(
     engine: Engine,
     config: &MeshConfig,
     tcp_routes: &[crate::runtime::TcpRouteSpec],
 ) -> Result<(), String> {
+    let container = ensure_container(engine, config).await?;
+    if container == ProxyContainer::Busy {
+        return Ok(());
+    }
+    connect_project(engine, config, tcp_routes).await?;
+    match container {
+        ProxyContainer::Conflict(conflict) => Err(conflict),
+        ProxyContainer::Ready | ProxyContainer::Busy => Ok(()),
+    }
+}
+
+/// Creates or replaces the shared container when needed. `config` supplies the bridge a new
+/// container starts on.
+pub async fn ensure_container(
+    engine: Engine,
+    config: &MeshConfig,
+) -> Result<ProxyContainer, String> {
     let fingerprint = jiji_network::config_fingerprint(engine_kind(engine));
     let state = proxy_state(engine, &fingerprint).await?.state;
     // A newer proxy belongs to another project's newer agent; its config is not ours to rewrite.
@@ -107,7 +135,7 @@ pub async fn reconcile(
     let mut conflict = None;
     if state == ProxyState::Replace {
         let Some(_guard) = lease.as_ref() else {
-            return Ok(()); // another project's agent is already handling it this tick
+            return Ok(ProxyContainer::Busy);
         };
         // Re-check now that the lease is held: another project's agent may have already
         // created/recreated it between the check above and acquiring the lease.
@@ -131,6 +159,16 @@ pub async fn reconcile(
         }
     }
     drop(lease);
+    Ok(conflict.map_or(ProxyContainer::Ready, ProxyContainer::Conflict))
+}
+
+/// Attaches the proxy to one project's bridge and applies that project's ingress rules. Never
+/// touches another project's attachment or rules.
+pub async fn connect_project(
+    engine: Engine,
+    config: &MeshConfig,
+    tcp_routes: &[crate::runtime::TcpRouteSpec],
+) -> Result<(), String> {
     ensure_attached(engine, config).await?;
     // The desired listen_port set, not a live query against jiji-proxy's own route table:
     // `local_reconcile::reconcile_tcp_routes` (run every tick, same as this function) keeps
@@ -199,11 +237,24 @@ pub async fn reconcile(
     // in-netns rewrite behind.
     let pid = container_pid(engine).await?;
     let relay_table = jiji_network::tcp_relay_table_name(&config.project_id);
-    apply_relay_netns_nat(pid, &relay_table, &tcp_ports).await?;
-    match conflict {
-        Some(conflict) => Err(conflict),
-        None => Ok(()),
+    apply_relay_netns_nat(pid, &relay_table, &tcp_ports).await
+}
+
+pub async fn network_exists(engine: Engine, network: &str) -> Result<bool, String> {
+    let output = Command::new(engine.as_str())
+        .args(["network", "ls", "--format", "{{.Name}}"])
+        .output()
+        .await
+        .map_err(|error| format!("could not run {engine}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not list {engine} networks: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|name| name.trim() == network))
 }
 
 /// jiji-proxy's own container PID as seen from the host -- the PID `nsenter --net=/proc/{pid}/ns/net`

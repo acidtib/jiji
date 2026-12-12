@@ -40,6 +40,23 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         discovery_interval_secs: u64,
     },
+    /// Runs the host agent in the foreground: the single owner of the shared jiji-proxy for every
+    /// project on this host.
+    RunHost {
+        #[arg(long)]
+        engine: Engine,
+        #[arg(long, default_value = jiji_agent::paths::DEFAULT_ROOT)]
+        agent_root: PathBuf,
+        #[arg(long, default_value = jiji_agent::host_agent::HOST_AGENT_DIR)]
+        host_dir: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        interval_secs: u64,
+    },
+    /// Prints the host agent's last reconcile result as JSON.
+    HostStatus {
+        #[arg(long, default_value = jiji_agent::host_agent::HOST_AGENT_DIR)]
+        host_dir: PathBuf,
+    },
     /// One-shot health check against a running agent's socket, for install verification and
     /// manual smoke testing.
     Ping {
@@ -131,6 +148,34 @@ async fn main() -> anyhow::Result<()> {
                 discovery_interval_secs,
             )
             .await
+        }
+        Command::RunHost {
+            engine,
+            agent_root,
+            host_dir,
+            interval_secs,
+        } => {
+            tokio::select! {
+                _ = jiji_agent::host_agent::run_loop(
+                    engine,
+                    agent_root,
+                    host_dir,
+                    Duration::from_secs(interval_secs.max(1)),
+                ) => Ok(()),
+                _ = wait_for_shutdown_signal() => Ok(()),
+            }
+        }
+        Command::HostStatus { host_dir } => {
+            let path = jiji_agent::host_agent::status_path(&host_dir);
+            let status = std::fs::read_to_string(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "could not read {}: {error}. Check that {} is running.",
+                    path.display(),
+                    jiji_agent::host_agent::HOST_AGENT_UNIT
+                )
+            })?;
+            println!("{status}");
+            Ok(())
         }
         Command::Ping { socket } => ping(socket).await,
         Command::Request { socket } => request(socket).await,

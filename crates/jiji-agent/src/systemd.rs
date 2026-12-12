@@ -43,6 +43,29 @@ pub fn render_unit(paths: &AgentPaths, project: &str, engine: Engine) -> String 
     )
 }
 
+/// The host agent's unit. `KillMode=process` for the same reason as `render_unit`: it starts
+/// jiji-proxy, which must outlive it.
+pub fn render_host_unit(binary: &std::path::Path, engine: Engine) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Jiji host agent\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         StartLimitIntervalSec=0\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={binary} run-host --engine {engine}\n\
+         Restart=always\n\
+         RestartSec=2\n\
+         KillMode=process\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        binary = binary.display(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +87,15 @@ mod tests {
         assert!(unit.contains("StartLimitIntervalSec=60"));
         assert!(unit.contains("StartLimitBurst=10"));
         assert!(unit.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn host_unit_always_restarts_and_leaves_the_proxy_running() {
+        let unit = render_host_unit(Path::new("/etc/jiji/host/bin/jiji-agent"), Engine::Podman);
+        assert!(unit.contains("ExecStart=/etc/jiji/host/bin/jiji-agent run-host --engine podman\n"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("StartLimitIntervalSec=0"));
+        assert!(unit.contains("KillMode=process"));
     }
 
     /// Regression test for a confirmed-live bug: without this, restarting the agent unit
