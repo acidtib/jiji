@@ -124,6 +124,8 @@ impl NetworkedContainerRun {
                 args.push(self.bridge_name.clone());
                 args.push("--ip".to_string());
                 args.push(self.address.to_string());
+                args.push("--mac-address".to_string());
+                args.push(mac_for(self.address));
                 args.extend(self.dns_args());
             }
             NetworkTarget::Host => {
@@ -161,6 +163,14 @@ impl NetworkedContainerRun {
     }
 }
 
+/// A MAC derived from the address, so a container that takes over a released address also takes
+/// over its MAC. Otherwise neighbours keep sending to the previous container until their entry
+/// expires.
+fn mac_for(address: Ipv4Addr) -> String {
+    let [a, b, c, d] = address.octets();
+    format!("02:42:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
+}
+
 fn shell_escape(value: &str) -> String {
     if !value.is_empty()
         && value
@@ -194,7 +204,7 @@ mod tests {
         );
         let command = run.shell_command();
         assert!(command.contains("--name demo-web-abc"));
-        assert!(command.contains("--ip 198.18.1.20"));
+        assert!(command.contains("--ip 198.18.1.20 --mac-address 02:42:c6:12:01:14"));
         assert!(command.contains(&format!("--dns {}", server.dns_address)));
         assert!(command.contains(&format!("--network {}", server.bridge_name)));
     }

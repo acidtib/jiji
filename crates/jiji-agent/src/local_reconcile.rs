@@ -762,6 +762,7 @@ async fn ensure_bridge_and_dns(engine: Engine, config: &MeshConfig) -> Result<bo
             .await
             .map_err(|error| error.to_string())?;
         if String::from_utf8_lossy(&output.stdout).contains(&dns) {
+            pin_bridge_mac(&config.local_runtime.bridge_interface).await?;
             return Ok(false);
         }
     }
@@ -784,6 +785,7 @@ async fn ensure_bridge_and_dns(engine: Engine, config: &MeshConfig) -> Result<bo
         .await
         .map_err(|error| error.to_string())?;
     if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&dns) {
+        pin_bridge_mac(&config.local_runtime.bridge_interface).await?;
         Ok(true)
     } else {
         Err(format!(
@@ -791,6 +793,30 @@ async fn ensure_bridge_and_dns(engine: Engine, config: &MeshConfig) -> Result<bo
             config.local_runtime.bridge_interface, dns
         ))
     }
+}
+
+/// The kernel's `NET_ADDR_SET`: the address was set explicitly.
+const MAC_SET_EXPLICITLY: &str = "3";
+
+/// An unpinned bridge takes the lowest MAC among its ports, so it changes as containers come and
+/// go, and every container loses the gateway and DNS until its neighbour entry expires. Setting
+/// the address the bridge already has pins it without interrupting anything.
+async fn pin_bridge_mac(interface: &str) -> Result<(), String> {
+    let read = |attribute: &str| {
+        let path = format!("/sys/class/net/{interface}/{attribute}");
+        std::fs::read_to_string(&path)
+            .map(|value| value.trim().to_string())
+            .map_err(|error| format!("could not read {path}: {error}"))
+    };
+    if read("addr_assign_type")? == MAC_SET_EXPLICITLY {
+        return Ok(());
+    }
+    let address = read("address")?;
+    command_required(
+        "ip",
+        &["link", "set", "dev", interface, "address", &address],
+    )
+    .await
 }
 
 /// Rebuilding a deleted bridge leaves the engine's network metadata intact, so containers still

@@ -49,6 +49,19 @@ fn scale_places_multiple_replicas_on_one_host_and_service_scale_shrinks_them() {
         Duration::from_secs(30),
     );
 
+    let address_assignment = docker_support::exec_vm1_stdout(&[
+        "cat",
+        &format!(
+            "/sys/class/net/{}/addr_assign_type",
+            jiji_network::bridge_interface_name(project)
+        ),
+    ]);
+    assert_eq!(
+        address_assignment.trim(),
+        "3",
+        "the bridge's MAC must be pinned, or the proxy loses DNS as replicas come and go"
+    );
+
     let containers_at_scale_2 = docker_support::all_container_ids_for_service("web");
     assert_eq!(
         containers_at_scale_2.len(),
