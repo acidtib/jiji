@@ -35,11 +35,11 @@ impl CoResidentAgent {
             )
     }
 
-    fn older_than_this_cli(&self) -> bool {
+    pub fn older_than_this_cli(&self) -> bool {
         version_below(self.version.as_deref(), AGENT_BUILD_VERSION)
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         format!(
             "{} (jiji-agent {}, {})",
             self.unit,
@@ -118,11 +118,9 @@ pub fn warnings(agents: &[CoResidentAgent]) -> Vec<String> {
                 Some(format!(
                     "{} predates jiji-agent v{MIN_PROXY_DOWNGRADE_GUARD_AGENT_VERSION} and puts its \
                      own older jiji-proxy back whenever the shared one is newer, which drops every \
-                     route on the host each time. Run `jiji server upgrade` from that project \
-                     first, or `systemctl disable --now {}` if that project no longer uses this \
-                     host.",
-                    agent.describe(),
-                    agent.unit
+                     route on the host each time. Run `jiji server upgrade`, which upgrades every \
+                     project's agent on the host.",
+                    agent.describe()
                 ))
             } else if !agent.is_active() {
                 Some(format!(
@@ -133,8 +131,8 @@ pub fn warnings(agents: &[CoResidentAgent]) -> Vec<String> {
                 ))
             } else if agent.older_than_this_cli() {
                 Some(format!(
-                    "{} is older than v{AGENT_BUILD_VERSION}. Run `jiji server upgrade` from that \
-                     project.",
+                    "{} is older than v{AGENT_BUILD_VERSION}. Run `jiji server upgrade`, which \
+                     upgrades every project's agent on the host.",
                     agent.describe()
                 ))
             } else {

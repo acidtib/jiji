@@ -18,15 +18,8 @@ use crate::runtime::{MeshConfig, RouteSpecs};
 
 pub const HOST_AGENT_DIR: &str = "/etc/jiji/host";
 pub const HOST_AGENT_UNIT: &str = "jiji-host-agent.service";
-const HOST_AGENT_UNIT_PATH: &str = "/etc/systemd/system/jiji-host-agent.service";
+pub const HOST_AGENT_UNIT_PATH: &str = "/etc/systemd/system/jiji-host-agent.service";
 const STATUS_FILE: &str = "status.json";
-
-/// Project agents leave the shared proxy alone while this is true. It checks that the unit is
-/// installed, not running: systemd restarts a crashed host agent, and a project agent stepping in
-/// meanwhile would bring back two owners.
-pub fn is_installed() -> bool {
-    Path::new(HOST_AGENT_UNIT_PATH).exists()
-}
 
 pub fn status_path(host_dir: &Path) -> PathBuf {
     host_dir.join(STATUS_FILE)
@@ -185,6 +178,7 @@ async fn reconcile_once(engine: Engine, agent_root: &Path) -> HostStatus {
         }
         Ok(ProxyContainer::Conflict(error)) | Err(error) => status.proxy_error = Some(error),
     }
+    let configs: Vec<MeshConfig> = ready.iter().map(|project| project.config.clone()).collect();
     // Continues after a proxy error: a proxy that is running but not as wanted still serves.
     for project in ready {
         let error = connect_project(engine, &project).await.err();
@@ -192,6 +186,11 @@ async fn reconcile_once(engine: Engine, agent_root: &Path) -> HostStatus {
             slug: project.slug,
             error,
         });
+    }
+    // After the loop: attaching a project's network can move the proxy's default route.
+    let configs: Vec<&MeshConfig> = configs.iter().collect();
+    if let Err(error) = proxy_bringup::apply_http_ingress(engine, &configs).await {
+        status.proxy_error.get_or_insert(error);
     }
     sort_projects(&mut status);
     status

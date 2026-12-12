@@ -84,7 +84,7 @@ rejected because `/dev/kvm` on GitHub-hosted runners is unreliable.
 | `docker_image_retention_test.rs` | `retain: 2` over 4 builds with distinct Dockerfiles leaves exactly the 2 newest tags |
 | `docker_stop_first_test.rs` | a host-port redeploy fails without `stop_first` (previous container untouched) and succeeds with it |
 | `docker_service_restart_rollback_test.rs` | `service rollback --version v1` and `service restart` replace the container with the right image |
-| `docker_host_agent_test.rs` | with the host agent installed, two projects' agents leave a deleted jiji-proxy alone, the host agent rebuilds it for both, and it keeps serving while the host agent is stopped |
+| `docker_host_agent_test.rs` | two projects with old agents: a failed `server upgrade` puts both back, a good one moves both and installs the host agent, which alone rebuilds jiji-proxy from then on; the last teardown removes it |
 
 An unchanged Dockerfile builds the same image ID regardless of `--version`,
 so tests that need distinct images must change the Dockerfile.

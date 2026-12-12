@@ -5,7 +5,7 @@
 //! bounded exponential backoff.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,12 +56,10 @@ pub async fn run_loop(
     engine: Engine,
     config: MeshConfig,
     startup_candidates: BTreeSet<String>,
-    routes_path: PathBuf,
 ) {
     let mut backoff = Backoff::new();
     loop {
-        let outcomes =
-            reconcile_once(&store, engine, &config, &startup_candidates, &routes_path).await;
+        let outcomes = reconcile_once(&store, engine, &config, &startup_candidates).await;
         let failed = outcomes.iter().any(|outcome| outcome.result.is_err());
         let delay = if failed {
             backoff.failure()
@@ -120,22 +118,8 @@ pub async fn reconcile_once(
     engine: Engine,
     config: &MeshConfig,
     startup_candidates: &BTreeSet<String>,
-    routes_path: &Path,
 ) -> Vec<RepairOutcome> {
     let mut outcomes = Vec::new();
-    // The host agent owns the shared proxy wherever it is installed. The three proxy components
-    // still report success, which clears a failure recorded before the handover.
-    let host_agent_installed = crate::host_agent::is_installed();
-    let routes = match load_route_specs(routes_path, config) {
-        Ok(routes) => routes,
-        Err(error) => {
-            outcomes.push(RepairOutcome {
-                component: "proxy_route_specs",
-                result: Err(error),
-            });
-            startup_route_specs(config)
-        }
-    };
     outcomes.push(RepairOutcome {
         component: "wireguard",
         result: ensure_link(
@@ -159,14 +143,6 @@ pub async fn reconcile_once(
             result: restart_managed_containers(engine, config).await,
         });
     }
-    outcomes.push(RepairOutcome {
-        component: "proxy_attachment",
-        result: if host_agent_installed {
-            Ok(())
-        } else {
-            crate::proxy_bringup::reconcile(engine, config, &routes.tcp_routes).await
-        },
-    });
     // Shared by containers/deployment_recovery/draining_cleanup below, avoiding three separate
     // `engine ps -a` spawns per tick.
     let discovery_result: Result<Vec<crate::store::Observation>, String> =
@@ -212,22 +188,18 @@ pub async fn reconcile_once(
             Err(error) => Err(error.clone()),
         },
     });
-    outcomes.push(RepairOutcome {
-        component: "proxy_routes",
-        result: if host_agent_installed {
-            Ok(())
-        } else {
-            reconcile_proxy_routes(engine, config, &routes.proxy_routes).await
-        },
-    });
-    outcomes.push(RepairOutcome {
-        component: "tcp_proxy_routes",
-        result: if host_agent_installed {
-            Ok(())
-        } else {
-            reconcile_tcp_routes(engine, config, &routes.tcp_routes).await
-        },
-    });
+    // Clears failures recorded before the host agent took these over.
+    for component in [
+        "proxy_route_specs",
+        "proxy_attachment",
+        "proxy_routes",
+        "tcp_proxy_routes",
+    ] {
+        outcomes.push(RepairOutcome {
+            component,
+            result: Ok(()),
+        });
+    }
     outcomes
 }
 

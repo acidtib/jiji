@@ -101,7 +101,7 @@ pub async fn run(
             let result = async {
                 let session = SshSession::connect(&options).await?;
                 handle.set_status(&name, "restarting");
-                let outcome = proxy::ensure_proxy(&session, engine, network, true).await;
+                let outcome = proxy::ensure_proxy(&session, engine, &project, network, true).await;
                 // No `HostGlobalProxy` lock is taken for this command today (a pre-existing
                 // gap, not introduced here), so this entry gets no `lock_scope`, the same as
                 // `service prune`'s unlocked audit entries.

@@ -608,7 +608,7 @@ pub async fn run(
                 public_host: proxy::parse_public_host(server_plan)?,
             });
             if let Err(error) =
-                proxy::ensure_proxy(session, config.builder.engine, network, false).await
+                proxy::ensure_proxy(session, config.builder.engine, &config.project, network, false).await
             {
                 cancel_forwards(&sessions, &registry_forwards).await;
                 return Err(error.context(format!("jiji-proxy is not ready on '{server_name}'")));

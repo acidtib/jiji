@@ -59,7 +59,7 @@ pub async fn ensure_ingress_rule(
         &format!("mkdir -p {RULES_DIR}"),
         "0644",
         RULES_PATH,
-        &jiji_network::render_nftables(INGRESS_TABLE, address, public_host, include_http, &[]),
+        &jiji_network::render_nftables(INGRESS_TABLE, address, &[public_host], include_http, &[]),
     )
     .await?;
 
@@ -123,6 +123,7 @@ pub async fn remove_project_tcp_tables(
     .await
 }
 
+/// Does nothing where the host agent is installed: it picks the address itself.
 pub async fn refresh_from_surviving_attachment(
     session: &SshSession,
     engine: ContainerEngine,
@@ -132,7 +133,8 @@ pub async fn refresh_from_surviving_attachment(
         return Ok(false);
     }
     let command = format!(
-        "docker inspect --format '{{{{range $name, $network := .NetworkSettings.Networks}}}}{{{{printf \"%s %s\\n\" $name $network.IPAddress}}}}{{{{end}}}}' {} 2>/dev/null || true",
+        "[ -f {} ] || docker inspect --format '{{{{range $name, $network := .NetworkSettings.Networks}}}}{{{{printf \"%s %s\\n\" $name $network.IPAddress}}}}{{{{end}}}}' {} 2>/dev/null || true",
+        jiji_agent::host_agent::HOST_AGENT_UNIT_PATH,
         jiji_network::CONTAINER_NAME
     );
     let result = session.execute(&command).await?;

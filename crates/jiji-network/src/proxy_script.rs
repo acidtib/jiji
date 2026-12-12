@@ -132,6 +132,16 @@ pub fn render_daemon_config() -> String {
     )
 }
 
+/// Podman otherwise waits 10 seconds for the proxy to drain, and by then it already refuses new
+/// connections. Docker kills at once.
+pub fn render_remove_command(engine: BridgeEngineKind) -> String {
+    let stop_timeout = match engine {
+        BridgeEngineKind::Docker => "",
+        BridgeEngineKind::Podman => " --time 1",
+    };
+    format!("{engine} container rm -f {CONTAINER_NAME}{stop_timeout}")
+}
+
 pub fn render_run_command(
     engine: BridgeEngineKind,
     network: Option<&ProxyRunNetwork<'_>>,
@@ -189,9 +199,10 @@ pub fn is_missing_image_error(stderr: &str) -> bool {
 }
 
 /// DNATs the public HTTP ports (when `include_http` is set), plus every currently-configured TCP
-/// route's public port (`tcp_ports`), to a single currently-attached jiji-proxy address. Never
-/// needs to represent every co-resident project's routes: jiji-proxy is one process listening on
-/// every attached interface, so any currently-attached address reaches the same process, which
+/// route's public port (`tcp_ports`), to one jiji-proxy address. `address` must be the one on the
+/// proxy's default route: it replies to clients through that interface, and strict reverse-path
+/// filtering drops traffic that came in through another. One address is enough for every project:
+/// jiji-proxy is one process listening on every attached interface, which
 /// does its own per-request routing (by Host header for HTTP, by `SO_ORIGINAL_DST` for raw TCP --
 /// see `crate::tcp_relay` in the jiji-proxy crate) -- not by which address the DNAT rule happened
 /// to name.
@@ -242,22 +253,23 @@ pub fn is_missing_image_error(stderr: &str) -> bool {
 pub fn render_nftables(
     table: &str,
     address: Ipv4Addr,
-    public_host: Ipv4Addr,
+    public_hosts: &[Ipv4Addr],
     include_http: bool,
     tcp_ports: &[u16],
 ) -> String {
-    let mut rules = if include_http {
-        format!(
-            "\t\tip daddr {public_host} tcp dport 80 dnat to {address}:{INTERNAL_HTTP_PORT}\n\
-         \t\tip daddr {public_host} tcp dport 443 dnat to {address}:{INTERNAL_HTTPS_PORT}\n"
-        )
-    } else {
-        String::new()
-    };
-    for port in tcp_ports {
-        rules.push_str(&format!(
-            "\t\tip daddr {public_host} tcp dport {port} dnat to {address}:{port}\n"
-        ));
+    let mut rules = String::new();
+    for public_host in public_hosts {
+        if include_http {
+            rules.push_str(&format!(
+                "\t\tip daddr {public_host} tcp dport 80 dnat to {address}:{INTERNAL_HTTP_PORT}\n\
+             \t\tip daddr {public_host} tcp dport 443 dnat to {address}:{INTERNAL_HTTPS_PORT}\n"
+            ));
+        }
+        for port in tcp_ports {
+            rules.push_str(&format!(
+                "\t\tip daddr {public_host} tcp dport {port} dnat to {address}:{port}\n"
+            ));
+        }
     }
     format!(
         "delete table ip {table}\n\
@@ -570,7 +582,7 @@ mod tests {
         let rendered = render_nftables(
             INGRESS_TABLE,
             "100.107.192.4".parse().unwrap(),
-            "203.0.113.10".parse().unwrap(),
+            &["203.0.113.10".parse().unwrap()],
             true,
             &[],
         );
@@ -604,7 +616,7 @@ mod tests {
         let rendered = render_nftables(
             INGRESS_TABLE,
             "100.107.192.4".parse().unwrap(),
-            "203.0.113.10".parse().unwrap(),
+            &["203.0.113.10".parse().unwrap()],
             true,
             &[5432, 6379],
         );
@@ -636,7 +648,7 @@ mod tests {
         let rendered = render_nftables(
             INGRESS_TABLE,
             "100.107.192.4".parse().unwrap(),
-            "203.0.113.10".parse().unwrap(),
+            &["203.0.113.10".parse().unwrap()],
             false,
             &[5432],
         );
@@ -685,7 +697,7 @@ mod tests {
         let rendered = render_nftables(
             INGRESS_TABLE,
             "100.107.192.4".parse().unwrap(),
-            "203.0.113.10".parse().unwrap(),
+            &["203.0.113.10".parse().unwrap()],
             false,
             &[5432],
         );
@@ -735,7 +747,7 @@ mod tests {
         let rendered = render_nftables(
             INGRESS_TABLE,
             "100.107.192.4".parse().unwrap(),
-            "203.0.113.10".parse().unwrap(),
+            &["203.0.113.10".parse().unwrap()],
             true,
             &[5432],
         );
@@ -756,5 +768,27 @@ mod tests {
             Some("100.107.192.4".parse().unwrap())
         );
         assert_eq!(surviving_proxy_address("bridge 172.17.0.2\n"), None);
+    }
+
+    #[test]
+    fn every_public_address_gets_its_own_ingress_lines() {
+        let rules = render_nftables(
+            INGRESS_TABLE,
+            "100.112.0.3".parse().unwrap(),
+            &[
+                "192.0.2.1".parse().unwrap(),
+                "203.0.113.10".parse().unwrap(),
+            ],
+            true,
+            &[],
+        );
+        for host in ["192.0.2.1", "203.0.113.10"] {
+            assert!(rules.contains(&format!(
+                "ip daddr {host} tcp dport 80 dnat to 100.112.0.3:8080"
+            )));
+            assert!(rules.contains(&format!(
+                "ip daddr {host} tcp dport 443 dnat to 100.112.0.3:8443"
+            )));
+        }
     }
 }

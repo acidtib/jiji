@@ -5,7 +5,7 @@ use jiji_config::ContainerEngine;
 use jiji_network::{classify_proxy, ProxyState, CONTAINER_NAME};
 use jiji_ssh::SshSession;
 
-fn engine_kind(engine: ContainerEngine) -> jiji_network::BridgeEngineKind {
+pub(crate) fn engine_kind(engine: ContainerEngine) -> jiji_network::BridgeEngineKind {
     match engine {
         ContainerEngine::Docker => jiji_network::BridgeEngineKind::Docker,
         ContainerEngine::Podman => jiji_network::BridgeEngineKind::Podman,
@@ -73,9 +73,20 @@ pub struct ProxyNetwork {
 pub async fn ensure_proxy(
     session: &SshSession,
     engine: ContainerEngine,
+    project: &str,
     network: Option<ProxyNetwork>,
     force: bool,
 ) -> anyhow::Result<ProxyStatus> {
+    // The host agent owns the container wherever it is installed. What follows is for hosts that
+    // no `server setup` or `server upgrade` has moved to it yet.
+    if crate::host_agent::ensure_ready(session, engine, project, force).await? {
+        crate::proxy_routes::check_version(session, engine, session.host()).await?;
+        return Ok(if force {
+            ProxyStatus::Started
+        } else {
+            ProxyStatus::AlreadyRunning
+        });
+    }
     let fingerprint = jiji_network::config_fingerprint(engine_kind(engine));
     let state = if force {
         ProxyState::Replace
@@ -216,7 +227,8 @@ async fn recreate(
     // here (`|| true`) rather than checked against `is_missing_container_error`, since a real
     // removal problem still surfaces as a `run` failure right after.
     let combined = format!(
-        "mkdir -p $(dirname {lock_path}); flock --close --timeout 60 {lock_path} -c 'set -eu; {engine} container rm -f {CONTAINER_NAME} >/dev/null 2>&1 || true; {run_command}'",
+        "mkdir -p $(dirname {lock_path}); flock --close --timeout 60 {lock_path} -c 'set -eu; {remove_command} >/dev/null 2>&1 || true; {run_command}'",
+        remove_command = jiji_network::render_remove_command(engine_kind(engine)),
         lock_path = jiji_agent::host_lease::DEFAULT_PATH,
     );
     let result = session.execute(&combined).await?;

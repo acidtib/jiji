@@ -1,7 +1,8 @@
-//! Docker-in-Docker integration suite, host agent: two projects on vm1, then the host agent
-//! installed beside their agents. Proves the project agents leave the shared proxy alone from
-//! then on, and that the host agent alone rebuilds it for both projects, including after a bridge
-//! is lost, when one project's bridge cannot take the proxy, and when the proxy is a newer version.
+//! Docker-in-Docker integration suite, host agent: two projects on vm1 with old agents and no host
+//! agent. Proves that one `server upgrade` moves the whole host, that a failed one puts every agent
+//! back, and that the host agent alone rebuilds the proxy for both projects afterwards, including
+//! after a bridge is lost, when one project's bridge cannot take the proxy, and when the proxy is a
+//! newer version.
 //!
 //! Requires `JIJI_DOCKER_TESTS=1` and the compose stack already up (`mise test-docker` runs
 //! both); otherwise this test skips itself (`docker_support::skip_unless_enabled`).
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const WEB_PROJECT: &str = "jijidockerhosta";
 const OTHER_PROJECT: &str = "jijidockerhostb";
+const OLD_VERSION: &str = "0.7.1";
 const HOST_BINARY: &str = "/etc/jiji/host/bin/jiji-agent";
 
 fn run(config: &Path, args: &[&str]) {
@@ -131,6 +133,49 @@ fn delete_web_bridge_and_wait_for_repair() {
     wait_for_web();
 }
 
+fn agent_binary(project: &str) -> String {
+    jiji_agent::AgentPaths::default_for_project(project)
+        .binary_path
+        .display()
+        .to_string()
+}
+
+fn agent_version(project: &str) -> String {
+    docker_support::exec_vm1_stdout(&[&agent_binary(project), "version"])
+        .trim()
+        .to_string()
+}
+
+fn agent_answers(project: &str) -> bool {
+    let paths = jiji_agent::AgentPaths::default_for_project(project);
+    docker_support::exec_vm1_ok(&[
+        &agent_binary(project),
+        "ping",
+        "--socket",
+        &paths.socket_path.display().to_string(),
+    ])
+}
+
+/// Removes the host agent and makes both project agents report an old version, which is what an
+/// upgrade from an earlier release finds.
+fn put_back_old_agents() {
+    vm1("systemctl disable --now jiji-host-agent.service; \
+         rm -rf /etc/systemd/system/jiji-host-agent.service /etc/jiji/host; \
+         systemctl daemon-reload");
+    for project in [WEB_PROJECT, OTHER_PROJECT] {
+        let binary = agent_binary(project);
+        vm1(&format!(
+            "mv {binary} {binary}.real && printf '%s\\n' '#!/bin/sh' \
+             '[ \"$1\" = version ] && echo {OLD_VERSION} && exit 0' \
+             'exec {binary}.real \"$@\"' > {binary} && chmod 755 {binary} && systemctl restart {}",
+            jiji_agent::AgentPaths::default_for_project(project).unit_name
+        ));
+        wait_for("the old agent", Duration::from_secs(30), || {
+            agent_answers(project)
+        });
+    }
+}
+
 #[test]
 fn the_host_agent_alone_rebuilds_the_shared_proxy_for_every_project() {
     if docker_support::skip_unless_enabled() {
@@ -147,39 +192,53 @@ fn the_host_agent_alone_rebuilds_the_shared_proxy_for_every_project() {
     run(&web, &["deploy", "-y"]);
     run(&other, &["server", "setup", "-y"]);
 
-    // Without a host agent, the project's own agent repairs both.
-    delete_web_bridge_and_wait_for_repair();
+    wait_for_clean_status();
 
-    let unit =
-        jiji_agent::systemd::render_host_unit(Path::new(HOST_BINARY), jiji_agent::Engine::Podman);
-    let installed = docker_support::exec_service_with_stdin(
-        "vm1",
-        &[
-            "sh",
-            "-c",
-            &format!(
-                "install -D -m 0644 /dev/stdin /etc/systemd/system/{unit_name} \
-                 && install -D -m 0755 {project_binary} {HOST_BINARY} && systemctl daemon-reload",
-                unit_name = jiji_agent::host_agent::HOST_AGENT_UNIT,
-                project_binary = jiji_agent::AgentPaths::default_for_project(WEB_PROJECT)
-                    .binary_path
-                    .display(),
-            ),
-        ],
-        unit.as_bytes(),
+    put_back_old_agents();
+    // The first attempt fails after both agents were replaced: the host agent cannot start.
+    vm1("mkdir -p /etc/systemd/system/jiji-host-agent.service.d && \
+         printf '[Service]\\nExecStart=\\nExecStart=/bin/false\\n' \
+         > /etc/systemd/system/jiji-host-agent.service.d/broken.conf");
+    let failed = docker_support::run_jiji(&web, &["server", "upgrade", "-y"]);
+    let failed_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&failed.stdout),
+        String::from_utf8_lossy(&failed.stderr)
     );
-    assert!(installed.status.success());
+    assert!(!failed.status.success(), "{failed_output}");
+    assert!(
+        failed_output.contains("put back as it was"),
+        "{failed_output}"
+    );
+    for project in [WEB_PROJECT, OTHER_PROJECT] {
+        assert_eq!(agent_version(project), OLD_VERSION, "{failed_output}");
+        assert!(agent_answers(project), "{project} runs again");
+    }
+    assert!(!docker_support::exec_vm1_ok(&[
+        "test",
+        "-e",
+        "/etc/systemd/system/jiji-host-agent.service"
+    ]));
+    wait_for_web();
 
-    // Let a pass that began before the unit existed finish.
-    std::thread::sleep(Duration::from_secs(10));
-    vm1("podman rm -f jiji-proxy");
+    // One upgrade, from one project, moves the whole host.
+    vm1("rm -r /etc/systemd/system/jiji-host-agent.service.d && systemctl daemon-reload");
+    run(&web, &["server", "upgrade", "-y"]);
+    for project in [WEB_PROJECT, OTHER_PROJECT] {
+        assert_ne!(agent_version(project), OLD_VERSION, "{project}");
+        assert!(agent_answers(project), "{project} answers");
+    }
+    wait_for_clean_status();
+    wait_for_web();
+
+    vm1("systemctl stop jiji-host-agent.service && podman rm -f jiji-proxy");
     std::thread::sleep(Duration::from_secs(15));
     assert!(
         !docker_support::exec_vm1_ok(&["podman", "container", "exists", "jiji-proxy"]),
-        "a project agent recreated the proxy while the host agent owns it"
+        "a project agent recreated the proxy"
     );
 
-    vm1("systemctl enable --now jiji-host-agent.service");
+    vm1("systemctl start jiji-host-agent.service");
     wait_for_web();
     let other_network = jiji_network::bridge_network_name(OTHER_PROJECT);
     wait_for("both projects attached", Duration::from_secs(30), || {
@@ -247,10 +306,20 @@ fn the_host_agent_alone_rebuilds_the_shared_proxy_for_every_project() {
     vm1("systemctl stop jiji-host-agent.service");
     docker_support::wait_for_http_ok(docker_support::PROXY_TEST_HOST, "/", Duration::from_secs(5));
 
-    vm1("systemctl disable jiji-host-agent.service; \
-         rm -rf /etc/systemd/system/jiji-host-agent.service /etc/jiji/host; \
-         systemctl daemon-reload");
+    vm1("systemctl start jiji-host-agent.service");
+    run(&web, &["proxy", "restart"]);
+    wait_for_web();
+
     run(&web, &["service", "remove", "-y", "-S", "web"]);
     run(&web, &["server", "teardown", "-y"]);
+    wait_for("the other project alone", Duration::from_secs(30), || {
+        host_status().is_some_and(|status| status.projects.len() == 1)
+    });
     run(&other, &["server", "teardown", "-y"]);
+    assert!(!docker_support::exec_vm1_ok(&[
+        "sh",
+        "-c",
+        "test -e /etc/systemd/system/jiji-host-agent.service || test -e /etc/jiji/host \
+         || podman container exists jiji-proxy"
+    ]));
 }

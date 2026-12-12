@@ -86,19 +86,12 @@ pub fn find_local_agent_binary() -> LocalAgentBinary {
     }
 }
 
-/// Idempotent: skips re-uploading the binary when the remote file's hash already matches (same
-/// fingerprint-and-skip shape as `engine::ensure_engine`'s version check), but always
-/// re-renders and re-installs the unit file and re-runs `enable --now` so a config-only change
-/// (e.g. switching container engines) still takes effect.
-///
-/// `binary_path: None` means the binary was already installed on the host (spike: the
-/// release-download install script did it), so the upload/hash step is skipped entirely and
-/// only the config/start tail runs.
+/// Idempotent. Installs the host agent's own binary, so `host_agent::install` must have run first;
+/// always rewrites the config and the unit and restarts the agent.
 pub async fn ensure_agent(
     session: &SshSession,
     engine: ContainerEngine,
     project: &str,
-    binary_path: Option<&Path>,
     mesh_config: &jiji_agent::runtime::MeshConfig,
     membership: &[jiji_agent::membership::MembershipRecord],
 ) -> anyhow::Result<AgentOutcome> {
@@ -119,31 +112,23 @@ pub async fn ensure_agent(
     run_required(session, &setup, "create the jiji agent's directories").await?;
 
     let was_active = is_unit_active(session, &paths.unit_name).await?;
-    let uploaded = match binary_path {
-        Some(binary_path) => {
-            let binary = tokio::fs::read(binary_path).await.map_err(|error| {
-                anyhow::anyhow!("could not read {}: {error}", binary_path.display())
-            })?;
-            let local_hash = hex_sha256(&binary);
-            let remote_hash = remote_sha256(session, &paths.binary_path).await?;
-            let uploaded = remote_hash.as_deref() != Some(local_hash.as_str());
-            if uploaded {
-                let staged = staged_binary_path(&paths.binary_path);
-                write_remote_bytes(session, "0755", &staged, &binary).await?;
-                run_required(
-                    session,
-                    &format!(
-                        "{SELF_TEST_FUNCTION}{}",
-                        promote_staged_binary_command(&paths.binary_path)
-                    ),
-                    "install the new jiji agent binary",
-                )
-                .await?;
-            }
-            uploaded
-        }
-        None => false,
-    };
+    let copied = session
+        .execute(&copy_host_binary_command(
+            &crate::host_agent::binary_path(),
+            &paths.binary_path,
+        ))
+        .await?;
+    if !copied.success {
+        anyhow::bail!(
+            "Could not install the new jiji agent binary on {}: {}. Fix the host error and retry the command.",
+            session.host(),
+            copied.stderr.trim()
+        );
+    }
+    let uploaded = copied
+        .stdout
+        .lines()
+        .any(|line| line.trim() == BINARY_REPLACED_MARKER);
 
     let unit = systemd::render_unit(&paths, project, to_agent_engine(engine));
     write_remote_text(
@@ -208,6 +193,20 @@ pub async fn ensure_agent(
     })
 }
 
+const BINARY_REPLACED_MARKER: &str = "JIJI_AGENT_BINARY_REPLACED=1";
+
+fn copy_host_binary_command(host_binary: &Path, binary: &Path) -> String {
+    format!(
+        "{SELF_TEST_FUNCTION}if [ -f {binary} ] && [ \"$(sha256sum < {binary})\" = \"$(sha256sum < {host})\" ]; \
+         then exit 0; fi; \
+         cp {host} {staged} || exit 1; {promote} && echo {BINARY_REPLACED_MARKER}",
+        binary = binary.display(),
+        host = host_binary.display(),
+        staged = staged_binary_path(binary).display(),
+        promote = promote_staged_binary_command(binary),
+    )
+}
+
 const ROLLED_BACK_MARKER: &str = "JIJI_AGENT_ROLLED_BACK=1";
 
 /// Where a new binary is written before its self-test; next to the live binary, since `/tmp` may
@@ -217,7 +216,8 @@ pub(crate) fn staged_binary_path(binary: &Path) -> PathBuf {
 }
 
 /// The binary a just-replaced agent is rolled back to. It exists only between a swap and the
-/// first successful start after it.
+/// first successful start after it. The state is kept alongside it: a new agent migrates its
+/// database on start, and the previous one refuses the result.
 pub(crate) fn previous_binary_path(binary: &Path) -> PathBuf {
     PathBuf::from(format!("{}.previous", binary.display()))
 }
@@ -263,9 +263,12 @@ fn start_agent_command(paths: &AgentPaths, project: &str) -> String {
          systemctl enable --now {unit} >/dev/null; \
          for attempt in 1 2 3 4 5; do {binary} ping --socket {socket} >/dev/null \
          && return 0; sleep 1; done; return 1; }}; \
-         if jiji_agent_start; then rm -f {previous}; exit 0; fi; \
+         if [ -f {previous} ] && [ -d {state} ]; then \
+         rm -rf {state}.previous && cp -a {state} {state}.previous || exit 1; fi; \
+         if jiji_agent_start; then rm -rf {previous} {state}.previous; exit 0; fi; \
          if [ -f {previous} ]; then systemctl stop {unit} >/dev/null 2>&1 || true; \
          mv -f {previous} {binary}; \
+         if [ -d {state}.previous ]; then rm -rf {state}; mv {state}.previous {state}; fi; \
          if jiji_agent_start; then echo {marker}; exit 0; fi; fi; \
          journalctl -u {unit} -n 10 --no-pager -o cat >&2 || true; exit 1",
         unit = paths.unit_name,
@@ -287,9 +290,13 @@ pub async fn remove_agent(session: &SshSession, project: &str) -> anyhow::Result
     let was_present = is_unit_active(session, &paths.unit_name).await?
         || path_exists(session, &paths.unit_path).await?;
 
+    // The restart drops a pass that already read this project and could still re-add its routes.
     let command = format!(
         "systemctl disable --now {unit} >/dev/null 2>&1 || true; \
-         rm -f {unit_path}; systemctl daemon-reload; rm -rf {project_dir}",
+         rm -f {unit_path}; systemctl daemon-reload; rm -rf {project_dir}; \
+         if [ -f {host_unit_path} ]; then systemctl restart {host_unit}; fi",
+        host_unit_path = jiji_agent::host_agent::HOST_AGENT_UNIT_PATH,
+        host_unit = jiji_agent::host_agent::HOST_AGENT_UNIT,
         unit = paths.unit_name,
         unit_path = paths.unit_path.display(),
         project_dir = paths.project_dir.display(),
@@ -312,7 +319,10 @@ async fn path_exists(session: &SshSession, path: &Path) -> anyhow::Result<bool> 
     Ok(result.success)
 }
 
-async fn remote_sha256(session: &SshSession, path: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) async fn remote_sha256(
+    session: &SshSession,
+    path: &Path,
+) -> anyhow::Result<Option<String>> {
     let command = format!("sha256sum {} 2>/dev/null | cut -d' ' -f1", path.display());
     let result = session.execute(&command).await?;
     let hash = result.stdout.trim();
@@ -347,7 +357,7 @@ async fn register_unit(session: &SshSession, path: &Path, unit: &str) -> anyhow:
     Ok(())
 }
 
-async fn write_remote_bytes(
+pub(crate) async fn write_remote_bytes(
     session: &SshSession,
     mode: &str,
     path: &Path,
@@ -375,7 +385,11 @@ async fn write_remote_text(
     write_remote_bytes(session, mode, path, content.as_bytes()).await
 }
 
-async fn run_required(session: &SshSession, command: &str, action: &str) -> anyhow::Result<()> {
+pub(crate) async fn run_required(
+    session: &SshSession,
+    command: &str,
+    action: &str,
+) -> anyhow::Result<()> {
     let result = session.execute(command).await?;
     if !result.success {
         anyhow::bail!(
@@ -459,6 +473,27 @@ mod tests {
         assert!(!staged_binary_path(&binary).exists());
     }
 
+    #[test]
+    fn the_host_binary_is_copied_only_when_it_differs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = dir.path().join("host-agent");
+        let binary = dir.path().join("jiji-agent");
+        write_script(&host, "echo new");
+        let copy = || {
+            let output = run_sh(&copy_host_binary_command(&host, &binary), None);
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8_lossy(&output.stdout).contains(BINARY_REPLACED_MARKER)
+        };
+
+        assert!(copy(), "first install");
+        assert!(!copy(), "unchanged");
+        write_script(&binary, "echo old");
+        assert!(copy(), "changed");
+        assert!(std::fs::read_to_string(previous_binary_path(&binary))
+            .unwrap()
+            .contains("echo old"));
+    }
+
     /// Stub `systemctl`/`journalctl` and a fake agent whose `ping` succeeds only when the binary
     /// contains `healthy`.
     fn start_fixture(new_binary_healthy: bool) -> (tempfile::TempDir, AgentPaths) {
@@ -473,12 +508,19 @@ mod tests {
         std::fs::create_dir_all(paths.binary_path.parent().unwrap()).expect("bin dir");
         let agent = |healthy: bool| {
             format!(
-                "# {}\nif [ \"$1\" = ping ]; then exit {}; fi\nexit 0",
+                "# {}\nif [ \"$1\" = ping ]; then exit {}; fi\n{}\nexit 0",
                 if healthy { "healthy" } else { "broken" },
-                if healthy { 0 } else { 1 }
+                if healthy { 0 } else { 1 },
+                if healthy {
+                    String::new()
+                } else {
+                    format!("echo migrated > {}", paths.db_path.display())
+                }
             )
         };
         write_script(&paths.binary_path, &agent(new_binary_healthy));
+        std::fs::create_dir_all(&paths.state_dir).expect("state dir");
+        std::fs::write(&paths.db_path, "old state").expect("state");
         write_script(&previous_binary_path(&paths.binary_path), &agent(true));
         (dir, paths)
     }
@@ -510,6 +552,10 @@ mod tests {
             .unwrap()
             .contains("healthy"));
         assert!(!previous_binary_path(&paths.binary_path).exists());
+        assert_eq!(
+            std::fs::read_to_string(&paths.db_path).unwrap(),
+            "old state"
+        );
     }
 
     #[test]
