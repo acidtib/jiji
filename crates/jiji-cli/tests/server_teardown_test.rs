@@ -17,6 +17,8 @@ use russh::server::{self, Auth, ChannelOpenHandle, Server as _, Session, Verifie
 use russh::{Channel, ChannelId};
 use tokio::net::TcpListener;
 
+const CONTAINS_PREFIX: &str = "contains:";
+
 #[derive(Clone, Default)]
 struct CannedResponse {
     success: bool,
@@ -114,6 +116,13 @@ impl server::Handler for TestServer {
         let response = self
             .responses
             .get(&command)
+            .or_else(|| {
+                self.responses.iter().find_map(|(key, response)| {
+                    key.strip_prefix(CONTAINS_PREFIX)
+                        .filter(|needle| command.contains(needle))
+                        .map(|_| response)
+                })
+            })
             .cloned()
             .unwrap_or_else(|| success(""));
 
@@ -803,4 +812,44 @@ async fn teardown_removes_live_routes_without_the_proxy_host_variable() {
         .filter_map(|command| command.split("route remove --host=").nth(1))
         .collect();
     assert_eq!(removed, ["web.example.com"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_proxy_and_its_certs_survive_while_another_projects_agent_remains() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let own_unit = AgentPaths::default_for_project("demo").unit_name;
+    let responses = HashMap::from([
+        (
+            inspect_status_command("docker", "jiji-proxy"),
+            success("exited\n"),
+        ),
+        (
+            format!("{CONTAINS_PREFIX}systemctl list-unit-files"),
+            success(&format!(
+                "{own_unit} inactive 0.7.8\njiji-agent-shop-1234.service failed 0.7.8\n"
+            )),
+        ),
+    ]);
+    let (harness, addr) = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let config_path = write_config_str(dir.path(), &config_yaml(addr, &key_path, "docker"));
+
+    let output = run_jiji_teardown(&config_path, &["-y"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout: {stdout}");
+    assert!(
+        stdout.contains("shared with other projects on this host: jiji-agent-shop-1234.service."),
+        "stdout: {stdout}"
+    );
+
+    let received = harness.received.lock().unwrap().clone();
+    assert!(
+        !received.contains(&remove_container_command("docker", "jiji-proxy")),
+        "{received:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|command| command.contains("rm -rf /etc/jiji/certs")),
+        "{received:?}"
+    );
 }

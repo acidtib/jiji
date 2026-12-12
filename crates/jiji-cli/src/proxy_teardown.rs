@@ -2,7 +2,7 @@ use jiji_config::{Config, ContainerEngine};
 use jiji_ssh::SshSession;
 
 use crate::proxy_routes::{RouteSummary, TcpRouteSummary};
-use crate::{container_ops, proxy_ingress, proxy_routes};
+use crate::{co_resident, container_ops, proxy_ingress, proxy_routes};
 
 /// Every `(host, path_prefix)` route a proxy-enabled service in this project would register,
 /// computed purely from config. Unlike kamal-proxy's `{project}-{service}-{port}` route names
@@ -131,14 +131,17 @@ pub enum ProxyContainerOutcome {
     Removed,
     AlreadyAbsent,
     RetainedInUseBy(Vec<RouteSummary>, Vec<TcpRouteSummary>),
+    /// Units of other projects' agents still installed on the host.
+    RetainedForAgents(Vec<String>),
 }
 
-/// Removes the jiji-proxy container itself only if no route remains for ANY project after this
-/// project's own routes are gone -- jiji-proxy is shared across every project on a host, so its
-/// container is never tied to a single project's ownership labels the way service containers are.
+/// Removes the jiji-proxy container and its certificates only if no route and no other project's
+/// agent remains on the host -- jiji-proxy is shared across every project, so its container is
+/// never tied to a single project's ownership labels the way service containers are.
 pub async fn teardown_proxy_container_if_unused(
     session: &SshSession,
     engine: ContainerEngine,
+    project: &str,
 ) -> anyhow::Result<ProxyContainerOutcome> {
     let remaining = list_routes(session, engine).await?;
     let remaining_tcp = list_tcp_routes(session, engine).await?;
@@ -146,6 +149,13 @@ pub async fn teardown_proxy_container_if_unused(
         return Ok(ProxyContainerOutcome::RetainedInUseBy(
             remaining,
             remaining_tcp,
+        ));
+    }
+    // A stopped or just-recreated proxy lists no routes, so an empty list alone proves nothing.
+    let other_agents = co_resident::inspect(session, project).await?;
+    if !other_agents.is_empty() {
+        return Ok(ProxyContainerOutcome::RetainedForAgents(
+            other_agents.into_iter().map(|agent| agent.unit).collect(),
         ));
     }
     if !container_ops::remove_if_present(session, engine, jiji_network::CONTAINER_NAME).await? {

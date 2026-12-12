@@ -548,6 +548,8 @@ After removing the agent, teardown removes project proxy routes, service and
 cron containers, optional named volumes, images, staging data, proxy
 attachments, and project networking. The shared proxy container and
 host-global ingress state are removed only when no project still uses them.
+A project still uses them while it has a live route or an installed agent unit:
+a stopped proxy lists no routes, so the route list alone is not enough.
 Exact names and ownership labels determine scope; teardown must not use broad
 globs or remove another project's resources.
 
