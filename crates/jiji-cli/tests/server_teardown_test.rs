@@ -579,7 +579,7 @@ async fn another_projects_container_is_left_untouched_not_blocking() {
     assert!(
         received
             .iter()
-            .any(|command| command.starts_with("docker inspect --format")
+            .any(|command| command.contains("docker inspect --format '{{range")
                 && command.contains("jiji-proxy")),
         "ingress must be refreshed even when this project's bridge was already detached: {received:?}"
     );

@@ -35,6 +35,29 @@ fn success(stdout: &str) -> CannedResponse {
     }
 }
 
+/// What a host answers once the host agent has been installed and has connected the project.
+fn host_agent_response(command: &str) -> Option<CannedResponse> {
+    if command.contains(" host-install ") {
+        return Some(success(&format!(
+            "{{\"version\":\"{}\",\"upgraded\":[\"testproject: v0.0.1 -> v{}\"]}}\n",
+            env!("JIJI_AGENT_BUILD_VERSION"),
+            env!("JIJI_AGENT_BUILD_VERSION"),
+        )));
+    }
+    if command.contains("/releases/download/jiji-agent-v") {
+        return Some(success("/etc/jiji/host/staged/jiji-agent\n"));
+    }
+    command.contains("/etc/jiji/host/status.json").then(|| {
+        success(&format!(
+            "1000\n{{\"version\":\"{}\",\"proxy_version\":\"{}\",\"updated_at\":1000,\
+             \"projects\":[{{\"slug\":\"{}\"}}]}}\n",
+            env!("JIJI_AGENT_BUILD_VERSION"),
+            jiji_network::PROXY_VERSION,
+            jiji_network::systemd_unit_slug("testproject"),
+        ))
+    })
+}
+
 #[derive(Clone)]
 struct TestServer {
     authorized_key: PublicKey,
@@ -143,6 +166,7 @@ impl server::Handler for TestServer {
                     })
                 })
                 .cloned()
+                .or_else(|| host_agent_response(&command))
                 .unwrap_or_else(|| success(""))
         };
 
@@ -346,11 +370,13 @@ fn proxy_fingerprint_current_response() -> CannedResponse {
 }
 
 fn agent_binary_install_command() -> String {
-    let paths = AgentPaths::default_for_project("testproject");
-    format!(
-        "install -D -m 0755 /dev/stdin {}.new",
-        paths.binary_path.display()
-    )
+    "install -D -m 0755 /dev/stdin /etc/jiji/host/staged/jiji-agent".to_string()
+}
+
+fn ran_host_install(commands: &[String]) -> bool {
+    commands
+        .iter()
+        .any(|c| c.contains("jiji-agent host-install --engine docker --project testproject"))
 }
 
 /// Every response common to a fully successful single-host run, regardless of scenario: a
@@ -487,12 +513,13 @@ async fn outdated_versions_are_upgraded() {
         commands.contains(&agent_binary_install_command()),
         "expected the outdated agent binary to be uploaded: {commands:?}"
     );
+    assert!(ran_host_install(&commands), "{commands:?}");
+    let replaced_proxy = commands
+        .iter()
+        .any(|c| c.contains("container rm -f jiji-proxy"));
     assert!(
-        commands
-            .iter()
-            .any(|c| c.contains("container rm -f jiji-proxy")
-                || (c.contains("flock") && c.contains("docker container rm -f jiji-proxy"))),
-        "expected the outdated proxy to be recreated: {commands:?}"
+        !replaced_proxy,
+        "only the host agent replaces the proxy: {commands:?}"
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -517,6 +544,7 @@ async fn ahead_versions_are_never_downgraded() {
     );
 
     let commands = harness.received.lock().unwrap().clone();
+    assert!(!ran_host_install(&commands), "{commands:?}");
     assert!(
         !commands.contains(&agent_binary_install_command()),
         "an ahead agent binary must never be touched: {commands:?}"
@@ -599,7 +627,7 @@ async fn an_agent_that_does_not_respond_is_reinstalled_and_restarted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_co_resident_agent_is_reported_before_upgrading() {
+async fn an_older_co_resident_agent_is_part_of_the_plan() {
     let (dir, key_path, client_key) = setup_test_dir();
     let mut responses = base_responses();
     responses.insert(agent_health_command(), agent_health_response("0.0.1"));
@@ -634,7 +662,10 @@ async fn an_older_co_resident_agent_is_reported_before_upgrading() {
         all.contains("jiji-agent-saca-1234.service (jiji-agent v0.6.5, active)"),
         "{all}"
     );
-    assert!(all.contains("Upgrade that project first"), "{all}");
+    assert!(
+        all.contains("[upgrade, other project on this host]"),
+        "{all}"
+    );
     assert!(
         !all.contains("jiji-agent-testproject"),
         "this project's own unit is not a co-resident: {all}"
@@ -751,11 +782,6 @@ async fn a_failed_agent_binary_upload_is_reported_and_the_command_fails() {
     assert!(
         stdout.contains("permission denied") || stderr.contains("permission denied"),
         "stdout: {stdout}\nstderr: {stderr}"
-    );
-    // The proxy component succeeded independently -- a failed agent apply must not hide it.
-    assert!(
-        stdout.contains("jiji-proxy") && !stdout.contains("jiji-proxy: permission denied"),
-        "stdout: {stdout}"
     );
 }
 
@@ -895,4 +921,48 @@ async fn an_enroll_failure_still_gets_membership_pushed_through_its_lock_session
             .any(|c| c.contains("systemctl enable --now")),
         "web1 should still have been upgraded despite web2's enroll failure: {web1_commands:?}"
     );
+}
+
+/// The host puts itself back on failure, so nothing may restart its agent afterwards, and a
+/// release that broke one host must not reach the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_host_stops_the_upgrade_before_the_next_one() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let mut web1_responses = base_responses();
+    web1_responses.insert(agent_health_command(), agent_health_response("0.0.1"));
+    web1_responses.insert(
+        format!("{CONTAINS_PREFIX} host-install "),
+        CannedResponse {
+            success: false,
+            stdout: String::new(),
+            stderr: "Error: blog did not start. Every agent on this host was put back as it was"
+                .to_string(),
+        },
+    );
+    let mut web2_responses = base_responses();
+    web2_responses.insert(agent_health_command(), agent_health_response("0.0.1"));
+    let web1 = spawn_test_server(client_key.public_key().clone(), web1_responses).await;
+    let web2 = spawn_test_server(client_key.public_key().clone(), web2_responses).await;
+    let config_path = write_two_server_config(dir.path(), web1.addr, web2.addr, &key_path);
+
+    let output = run_jiji_server_upgrade(&config_path, &[]);
+
+    assert!(!output.status.success());
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(all.contains("put back as it was"), "{all}");
+    assert!(all.contains("not attempted, because web1 failed"), "{all}");
+    assert!(!ran_host_install(&web2.received.lock().unwrap()));
+    for host in [&web1, &web2] {
+        let commands = host.received.lock().unwrap().clone();
+        assert!(
+            !commands
+                .iter()
+                .any(|c| c.contains("systemctl enable --now")),
+            "{commands:?}"
+        );
+    }
 }

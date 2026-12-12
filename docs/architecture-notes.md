@@ -279,13 +279,11 @@ each tick. Before a routes file exists, the agent falls back to the lists in
 
 ### Host agent
 
-`jiji-agent run-host` is the single owner of the shared proxy on a host. No
-jiji command installs it yet; until one does, project agents manage the proxy
-as described below.
+`jiji-agent run-host` (`jiji-host-agent.service`) is the single owner of the
+shared proxy on a host. Project agents never touch the proxy container, its
+ingress rules, or its routes. `server setup` and `server upgrade` install it.
 
-- Once `jiji-host-agent.service` is installed, project agents leave the proxy
-  container, its ingress rules, and its routes alone, even while the host
-  agent is down. systemd restarts it, and the proxy keeps serving meanwhile.
+- While it is down the proxy keeps serving and systemd restarts it.
 - It reads each project's existing `mesh.json` and `proxy-routes.json` and
   writes nothing under `/etc/jiji/agent`. Both formats are therefore a
   contract between agent releases: add fields with a default, never rename or
@@ -301,24 +299,44 @@ as described below.
   apply a route without recording it in `proxy-routes.json`.
 - `jiji-agent host-status` prints the result of its last pass.
 
+### Installing and upgrading a host
+
+`server setup` and `server upgrade` put the new binary on the host and run its
+`host-install` command (`host_install.rs`) before they touch their own
+project's agent. It moves the whole host at once:
+
+1. Waits for running jiji commands in other projects whose agent is older.
+2. Records live proxy routes that an older CLI applied without saving.
+3. Backs up each older agent's binary, unit, and state, then upgrades it. The
+   state is copied because an older agent refuses a migrated database.
+4. Starts the host agent and waits until it has the proxy running and every
+   active project connected.
+
+Any failure restores every agent. Progress is journaled under
+`/etc/jiji/host/rollback`, so the next run first undoes one that was killed.
+Project agents then run the host agent's own binary, which means an older CLI
+never downgrades a host. `server upgrade` handles one host at a time and stops
+at the first failure.
+
+On a host that neither command has moved yet, the CLI still manages the proxy
+itself (`proxy::ensure_proxy`), and so do the agents installed there.
+
 ### Proxy version on a shared host
 
-Each agent reconciles jiji-proxy to the image its own build pairs with, with
+The host agent reconciles jiji-proxy to the image its build pairs with, with
 two limits:
 
-- It never replaces a newer proxy (`ProxyState::Newer`, jiji-agent v0.7.4 and
-  later), so among current agents the newest image wins and stays. A stopped
-  newer proxy is started, or rebuilt from its own image if it cannot start.
-- Agents older than v0.7.4 replace any proxy that differs from theirs. Next to
-  a newer agent, that flips the container between two images on every tick.
-  A newer agent that has replaced a running proxy 3 times within 10 minutes
-  stops replacing a running proxy until it restarts and reports the conflict
-  as a `proxy_attachment` component failure. A stopped or missing proxy is
-  still recreated.
+- It never replaces a newer proxy (`ProxyState::Newer`). A stopped newer proxy
+  is started, or rebuilt from its own image if it cannot start.
+- An older CLI can still install an agent older than v0.7.4, which replaces any
+  proxy that differs from its own. After replacing a running proxy 3 times
+  within 10 minutes, the host agent stops doing so until it restarts and
+  reports the conflict in its status. A stopped or missing proxy is still
+  recreated.
 
-`server upgrade` and `network diagnostics` list other projects' agent units on
-each host (`co_resident.rs`) and flag ones older than v0.7.4 or not running.
-Diagnostics also counts jiji-proxy `create` events in the last 10 minutes.
+`network diagnostics` lists other projects' agent units on each host
+(`co_resident.rs`) and flags old or stopped ones. It also counts jiji-proxy
+`create` events in the last 10 minutes.
 
 ### HTTP and HTTPS routes
 
@@ -581,6 +599,8 @@ project setting up concurrently is either seen or waits for the removal to
 finish. A failed unit listing fails the step and removes nothing. Certificates
 and ingress are removed even when the container is already gone, so a retry
 finishes an interrupted teardown.
+The host agent goes in that same script, before the container it would
+recreate.
 Exact names and ownership labels determine scope; teardown must not use broad
 globs or remove another project's resources.
 

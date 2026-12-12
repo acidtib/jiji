@@ -97,15 +97,13 @@ async fn local_agent_binary_version(path: &Path) -> LocalAgentVersion {
 }
 
 /// Shared by `server setup` and `server upgrade`: resolves where the jiji-agent binary to
-/// install comes from (local discovery, explicit env override, or the GitHub release download)
-/// and renders the host-side install script for the managed case. `bail_context` and
-/// `download_notice` carry each command's own wording for the two user-facing strings.
+/// install comes from (local discovery, explicit env override, or the GitHub release download).
+/// `bail_context` and `download_notice` carry each command's own wording.
 pub async fn resolve_agent_binary_source(
-    project: &str,
     bail_context: &str,
     download_notice: impl FnOnce(&str) -> String,
-) -> anyhow::Result<(AgentBinarySource, Option<String>)> {
-    let binary_source = match crate::agent_install::find_local_agent_binary() {
+) -> anyhow::Result<AgentBinarySource> {
+    Ok(match crate::agent_install::find_local_agent_binary() {
         crate::agent_install::LocalAgentBinary::Found { path, explicit } => {
             match local_agent_binary_version(&path).await {
                 LocalAgentVersion::Current => AgentBinarySource::Local(path),
@@ -160,49 +158,18 @@ pub async fn resolve_agent_binary_source(
             jiji_tui::Ui::say(&download_notice(&download.version), 1);
             AgentBinarySource::Managed(download)
         }
-    };
-    let remote_install_script = match &binary_source {
-        AgentBinarySource::Managed(download) => {
-            let paths = jiji_agent::AgentPaths::default_for_project(project);
-            let bin_dir = paths
-                .binary_path
-                .parent()
-                .expect("binary path always has a parent directory");
-            Some(remote_install_script(
-                &download.base_url,
-                &download.version,
-                &paths.project_dir,
-                bin_dir,
-                &paths.state_dir,
-                &paths.binary_path,
-            ))
-        }
-        AgentBinarySource::Local(_) => None,
-    };
-    Ok((binary_source, remote_install_script))
+    })
 }
 
-/// Renders the host-side install script for remote mode: detects the remote arch, downloads the
-/// matching artifact and its `.sha256` sidecar from the release, verifies the hash, and installs
-/// the binary -- skipping the download when the installed binary already matches (same
-/// fingerprint-and-skip shape as `agent_install::ensure_agent`). Mirrors `engine.rs`'s
-/// podman-static remote-install precedent. Either way the binary must pass
-/// `agent_install::SELF_TEST_FUNCTION` on the host; a new one is staged, tested, and only then
-/// swapped in, keeping the old one for `ensure_agent`'s rollback.
-///
-/// Prints `JIJI_AGENT_BINARY_CHANGED=0`/`=1` as its last line of stdout: `ensure_agent` is always
-/// called with `binary_path: None` afterward (this script already did any real install work), so
-/// its own `uploaded` flag is hardcoded `false` and can't tell a caller whether a binary was
-/// actually replaced here or the hash already matched. `commands::server::upgrade` reads this
-/// marker instead of trusting `ensure_agent`'s resulting `AgentStatus`, which would otherwise
-/// report a freshly-upgraded host as merely "already current" (see its own doc comment).
-pub fn remote_install_script(
+/// Renders the host-side download: picks the asset for the host's architecture, verifies it
+/// against the release's `.sha256`, and leaves it at `staged` once it passes
+/// `agent_install::SELF_TEST_FUNCTION`. Skips the download when `installed` is already that
+/// release. The last line of its output is the binary to run, see `host_agent::install`.
+pub fn remote_download_script(
     base_url: &str,
     version: &str,
-    project_dir: &Path,
-    bin_dir: &Path,
-    state_dir: &Path,
-    binary_path: &Path,
+    installed: &Path,
+    staged: &Path,
 ) -> String {
     format!(
         "set -eu; \
@@ -215,76 +182,27 @@ aarch64|arm64) asset=jiji-agent-linux-arm64 ;; \
 esac; \
 tmp=$(mktemp -d); \
 trap 'rm -rf \"$tmp\"' EXIT; \
-curl -fsSL --retry 3 \"{base}/releases/download/jiji-agent-v{version}/$asset.sha256\" -o \"$tmp/$asset.sha256\"; \
+curl -fsSL --retry 3 \"{base_url}/releases/download/jiji-agent-v{version}/$asset.sha256\" -o \"$tmp/$asset.sha256\"; \
 expected=$(awk '{{print $1}}' \"$tmp/$asset.sha256\"); \
-if [ -f {binary} ] && [ \"$(sha256sum {binary} | awk '{{print $1}}')\" = \"$expected\" ]; then jiji_agent_self_test {binary}; rm -f {staged}; echo JIJI_AGENT_BINARY_CHANGED=0; exit 0; fi; \
-curl -fsSL --retry 3 \"{base}/releases/download/jiji-agent-v{version}/$asset\" -o \"$tmp/$asset\"; \
+if [ -f {installed} ] && [ \"$(sha256sum {installed} | awk '{{print $1}}')\" = \"$expected\" ]; then jiji_agent_self_test {installed}; echo {installed}; exit 0; fi; \
+curl -fsSL --retry 3 \"{base_url}/releases/download/jiji-agent-v{version}/$asset\" -o \"$tmp/$asset\"; \
 actual=$(sha256sum \"$tmp/$asset\" | awk '{{print $1}}'); \
 if [ \"$expected\" != \"$actual\" ]; then echo \"jiji-agent: sha256 mismatch for $asset (expected $expected, got $actual)\" >&2; exit 1; fi; \
-install -d -m 0700 {project_dir} {bin_dir} {state_dir}; \
-install -m 0755 \"$tmp/$asset\" {staged}; \
-{promote}; \
-echo JIJI_AGENT_BINARY_CHANGED=1",
+install -D -m 0755 \"$tmp/$asset\" {staged}; \
+if ! jiji_agent_self_test {staged}; then rm -f {staged}; exit 1; fi; \
+echo {staged}",
         self_test = crate::agent_install::SELF_TEST_FUNCTION,
-        staged = crate::agent_install::staged_binary_path(binary_path).display(),
-        promote = crate::agent_install::promote_staged_binary_command(binary_path),
-        base = base_url,
-        version = version,
-        project_dir = project_dir.display(),
-        bin_dir = bin_dir.display(),
-        state_dir = state_dir.display(),
-        binary = binary_path.display(),
+        installed = installed.display(),
+        staged = staged.display(),
     )
-}
-
-/// `true` when `remote_install_script`'s stdout ends with its `JIJI_AGENT_BINARY_CHANGED=1`
-/// marker, i.e. it actually downloaded and installed a new binary rather than finding the
-/// existing one already matched.
-pub fn remote_install_script_changed_binary(stdout: &str) -> bool {
-    stdout
-        .lines()
-        .next_back()
-        .map(str::trim)
-        .is_some_and(|line| line == "JIJI_AGENT_BINARY_CHANGED=1")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn remote_install_script_verifies_and_installs() {
-        let script = remote_install_script(
-            "https://github.com/acidtib/jiji",
-            "0.4.9",
-            Path::new("/etc/jiji/agent/demo/bin"),
-            Path::new("/etc/jiji/agent/demo/bin"),
-            Path::new("/etc/jiji/agent/demo/state"),
-            Path::new("/etc/jiji/agent/demo/bin/jiji-agent"),
-        );
-        assert!(script.contains("jiji-agent-linux-x86_64"));
-        assert!(script.contains("jiji-agent-linux-arm64"));
-        assert!(
-            script.contains("https://github.com/acidtib/jiji/releases/download/jiji-agent-v0.4.9")
-        );
-        assert!(script.contains("sha256sum"));
-        assert!(script.contains("sha256 mismatch"));
-        assert!(script.contains("install -m 0755"));
-        assert!(script.contains("install -d -m 0700"));
-        assert!(script.contains("mktemp -d"));
-        assert!(script.contains("trap 'rm -rf"));
-        assert!(script.contains("/etc/jiji/agent/demo/bin/jiji-agent"));
-        assert!(script.contains("JIJI_AGENT_BINARY_CHANGED=0"));
-        assert!(script.contains("JIJI_AGENT_BINARY_CHANGED=1"));
-        assert!(script.contains("jiji_agent_self_test /etc/jiji/agent/demo/bin/jiji-agent.new"));
-        assert!(script.contains("jiji_agent_self_test /etc/jiji/agent/demo/bin/jiji-agent;"));
-        assert!(script.contains(
-            "cp -p /etc/jiji/agent/demo/bin/jiji-agent /etc/jiji/agent/demo/bin/jiji-agent.previous"
-        ));
-    }
-
     /// Runs the whole rendered script with `curl` stubbed to serve `release` files by name, so
-    /// `set -eu`, the self-test, the hash-match branch, and the promote run together.
+    /// `set -eu`, the hash-match branch, and the self-test run together.
     struct ScriptFixture {
         dir: tempfile::TempDir,
         binary: PathBuf,
@@ -334,14 +252,11 @@ mod tests {
         }
 
         fn run(&self) -> std::process::Output {
-            let agent = self.dir.path().join("agent");
-            let script = remote_install_script(
+            let script = remote_download_script(
                 "https://example.invalid",
                 "0.0.0",
-                &agent,
-                self.binary.parent().unwrap(),
-                &agent.join("state"),
                 &self.binary,
+                &self.staged(),
             );
             let path = std::env::var("PATH").unwrap_or_default();
             std::process::Command::new("sh")
@@ -355,87 +270,63 @@ mod tests {
                 .expect("run script")
         }
 
-        fn read(&self, path: &Path) -> String {
-            std::fs::read_to_string(path).unwrap_or_default()
-        }
-
-        fn previous(&self) -> PathBuf {
-            crate::agent_install::previous_binary_path(&self.binary)
-        }
-
         fn staged(&self) -> PathBuf {
-            crate::agent_install::staged_binary_path(&self.binary)
+            self.dir.path().join("staged/jiji-agent")
+        }
+
+        fn last_line(output: &std::process::Output) -> String {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .to_string()
         }
     }
 
     #[test]
-    fn the_install_script_swaps_in_a_release_that_passes_the_self_test() {
+    fn a_new_release_is_staged_without_touching_the_installed_binary() {
         let fixture = ScriptFixture::new("echo new");
         fixture.install("echo old");
 
         let output = fixture.run();
 
         assert!(output.status.success(), "{output:?}");
-        assert!(remote_install_script_changed_binary(
-            &String::from_utf8_lossy(&output.stdout)
-        ));
-        assert!(fixture.read(&fixture.binary).contains("echo new"));
-        assert!(fixture.read(&fixture.previous()).contains("echo old"));
-        assert!(!fixture.staged().exists());
+        assert_eq!(
+            ScriptFixture::last_line(&output),
+            fixture.staged().display().to_string()
+        );
+        assert!(std::fs::read_to_string(fixture.staged())
+            .unwrap()
+            .contains("echo new"));
+        assert!(std::fs::read_to_string(&fixture.binary)
+            .unwrap()
+            .contains("echo old"));
     }
 
     #[test]
-    fn the_install_script_keeps_the_installed_binary_when_the_release_dies_with_sigill() {
+    fn a_release_that_dies_with_sigill_is_not_staged() {
         let fixture = ScriptFixture::new("kill -ILL $$");
-        fixture.install("echo old");
 
         let output = fixture.run();
 
         assert!(!output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!stdout.contains("JIJI_AGENT_BINARY_CHANGED"), "{stdout}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("needs a newer CPU"), "{stderr}");
-        assert!(fixture.read(&fixture.binary).contains("echo old"));
-        assert!(!fixture.previous().exists());
         assert!(!fixture.staged().exists());
     }
 
     #[test]
-    fn the_install_script_fails_when_the_installed_release_dies_with_sigill() {
-        let fixture = ScriptFixture::new("kill -ILL $$");
-        fixture.install("kill -ILL $$");
-
-        let output = fixture.run();
-
-        assert!(!output.status.success());
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("JIJI_AGENT_BINARY_CHANGED"));
-    }
-
-    #[test]
-    fn the_install_script_clears_a_stale_staged_binary_when_already_current() {
+    fn an_installed_release_is_used_as_it_is() {
         let fixture = ScriptFixture::new("echo current");
         fixture.install("echo current");
-        std::fs::write(fixture.staged(), "leftover").unwrap();
 
         let output = fixture.run();
 
         assert!(output.status.success(), "{output:?}");
-        assert!(!remote_install_script_changed_binary(
-            &String::from_utf8_lossy(&output.stdout)
-        ));
+        assert_eq!(
+            ScriptFixture::last_line(&output),
+            fixture.binary.display().to_string()
+        );
         assert!(!fixture.staged().exists());
-    }
-
-    #[test]
-    fn remote_install_script_changed_binary_reads_the_trailing_marker() {
-        assert!(remote_install_script_changed_binary(
-            "some noise\nJIJI_AGENT_BINARY_CHANGED=1\n"
-        ));
-        assert!(!remote_install_script_changed_binary(
-            "some noise\nJIJI_AGENT_BINARY_CHANGED=0\n"
-        ));
-        assert!(!remote_install_script_changed_binary(""));
-        assert!(!remote_install_script_changed_binary("garbage"));
     }
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use jiji_agent::api::{RequestBody, ResponseBody};
+use jiji_agent::host_install::InstallReport;
 use jiji_agent::membership::MembershipScope;
 use jiji_config::{validate_config, Config, ContainerEngine, NamedServer};
 use jiji_network::NetworkPlanner;
@@ -27,7 +28,6 @@ use crate::commands::server::setup::{
 };
 use crate::engine;
 use crate::lock::{LockRequest, LockScope};
-use crate::proxy::{self, ProxyStatus};
 use crate::ssh_adapter;
 
 type ComponentOutcomes = BTreeMap<String, Result<String, String>>;
@@ -311,17 +311,18 @@ pub async fn run(
             })
             .collect();
         let mut neighbor_warnings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut downgrade_risk_hosts: Vec<String> = Vec::new();
+        let mut co_resident_upgrades: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, agent, proxy, neighbors) in pool.execute_concurrent(read_operations).await {
             match neighbors {
                 Ok(neighbors) => {
-                    if neighbors
-                        .iter()
-                        .any(co_resident::CoResidentAgent::downgrades_shared_proxy)
-                    {
-                        downgrade_risk_hosts.push(name.clone());
-                    }
-                    neighbor_warnings.insert(name.clone(), co_resident::warnings(&neighbors));
+                    let (older, current): (Vec<_>, Vec<_>) = neighbors
+                        .into_iter()
+                        .partition(co_resident::CoResidentAgent::older_than_this_cli);
+                    co_resident_upgrades.insert(
+                        name.clone(),
+                        older.iter().map(|agent| agent.describe()).collect(),
+                    );
+                    neighbor_warnings.insert(name.clone(), co_resident::warnings(&current));
                 }
                 Err(error) => {
                     neighbor_warnings.insert(
@@ -350,6 +351,9 @@ pub async fn run(
                 read.agent.status,
                 VersionStatus::Outdated | VersionStatus::NotResponding
             ) || matches!(read.proxy.status, VersionStatus::Outdated)
+                || co_resident_upgrades
+                    .get(name)
+                    .is_some_and(|agents| !agents.is_empty())
             {
                 any_outdated = true;
             }
@@ -372,23 +376,20 @@ pub async fn run(
                 ),
                 2,
             );
+            for agent in co_resident_upgrades.get(name).into_iter().flatten() {
+                Ui::say(
+                    &format!(
+                        "{agent} -> v{} [upgrade, other project on this host]",
+                        crate::version_requirements::AGENT_BUILD_VERSION
+                    ),
+                    2,
+                );
+            }
             for warning in neighbor_warnings.get(name).into_iter().flatten() {
                 Ui::result_warn(name, warning);
             }
         }
 
-        let fight_warning = (!downgrade_risk_hosts.is_empty() && any_outdated).then(|| {
-            format!(
-                "An older jiji-agent from another project shares jiji-proxy on {}. After this \
-                 upgrade the two agents replace jiji-proxy back and forth, dropping every route \
-                 on the host each time, until the newer agent stops after 3 replacements or that \
-                 project is upgraded. Upgrade that project first.",
-                downgrade_risk_hosts.join(", ")
-            )
-        });
-        if let Some(warning) = &fight_warning {
-            Ui::warn(warning);
-        }
         if !any_outdated {
             Ui::say(
                 "Nothing is outdated. Refreshing configuration on already-current hosts.",
@@ -400,10 +401,7 @@ pub async fn run(
                     "Refusing to prompt for confirmation without a terminal attached. Pass --yes to confirm the upgrade when running non-interactively (e.g. CI/CD)."
                 );
             }
-            let confirmed = match &fight_warning {
-                Some(_) => Ui::confirm("Upgrade anyway, before the other project's agents?", false)?,
-                None => Ui::confirm("Proceed with upgrading these components?", true)?,
-            };
+            let confirmed = Ui::confirm("Proceed with upgrading these components?", true)?;
             if !confirmed {
                 anyhow::bail!("Server upgrade cancelled: not confirmed.");
             }
@@ -425,9 +423,23 @@ pub async fn run(
             })
             .map(|(name, read)| (name.clone(), read.agent.clone()))
             .collect();
+
+        Ui::section("Upgrading Hosts:");
+        let binary_source = agent_distribution::resolve_agent_binary_source(
+            "jiji server upgrade requires the authoritative jiji agent",
+            |version| {
+                format!(
+                    "No local jiji-agent binary found; installing jiji-agent v{version} from the \
+                     release on hosts that need it."
+                )
+            },
+        )
+        .await?;
+        let (reports, host_errors) =
+            upgrade_hosts(&config, &agent_reads, &sessions, &binary_source).await;
         let agent_targets: Vec<(String, NamedServer)> = reachable
             .iter()
-            .filter(|(name, _)| agent_reads.contains_key(name))
+            .filter(|(name, _)| reports.contains_key(name))
             .cloned()
             .collect();
         let ahead_names: BTreeSet<String> = reads
@@ -448,10 +460,15 @@ pub async fn run(
                 &ssh,
                 &sessions,
                 &agent_reads,
+                &reports,
                 &ahead_names,
             )
             .await?
         };
+        // Over anything recorded since: a host that failed above was not upgraded.
+        for (name, error) in &host_errors {
+            host_agent_outcomes.insert(name.clone(), Err(error.clone()));
+        }
         for (name, read) in reads
             .iter()
             .filter(|(_, read)| matches!(read.agent.status, VersionStatus::Ahead))
@@ -476,23 +493,7 @@ pub async fn run(
         }
 
         Ui::section("Upgrading Jiji Proxy:");
-        let proxy_status: BTreeMap<String, VersionStatus> = reads
-            .iter()
-            .filter(|(_, read)| {
-                !matches!(
-                    read.proxy.status,
-                    VersionStatus::Unavailable | VersionStatus::NotResponding
-                )
-            })
-            .map(|(name, read)| (name.clone(), read.proxy.status))
-            .collect();
-        let proxy_targets: Vec<(String, NamedServer)> = reachable
-            .iter()
-            .filter(|(name, _)| proxy_status.contains_key(name))
-            .cloned()
-            .collect();
-        let host_proxy_outcomes =
-            upgrade_proxies(&config, &proxy_targets, &sessions, &proxy_status).await?;
+        let host_proxy_outcomes = check_proxies(&config, &reads, &reports, &sessions).await;
         for (name, outcome) in &host_proxy_outcomes {
             match outcome {
                 Ok(detail) => Ui::result_ok(name, &format!("jiji-proxy {detail}")),
@@ -553,7 +554,8 @@ pub async fn run(
         if matches!(
             read.proxy.status,
             VersionStatus::Unavailable | VersionStatus::NotResponding
-        ) {
+        ) && !matches!(proxy_outcomes.get(name), Some(Ok(_)))
+        {
             failed = true;
         }
         if matches!(read.agent.status, VersionStatus::NotResponding)
@@ -682,9 +684,9 @@ fn plan_action(status: VersionStatus, is_agent: bool) -> &'static str {
         (VersionStatus::Current, _) => "refresh config",
         (VersionStatus::Unknown, _) => "refresh config (unparseable version)",
         (VersionStatus::Ahead, true) => "refresh config (ahead of required, binary not touched)",
-        (VersionStatus::Ahead, false) => "skip (ahead of required, would downgrade)",
+        (VersionStatus::Ahead, false) => "keep (ahead of required)",
         (VersionStatus::NotResponding, true) => "repair (reinstall and restart)",
-        (VersionStatus::NotResponding, false) => "skip (not responding)",
+        (VersionStatus::NotResponding, false) => "repair (start or recreate)",
         (VersionStatus::Unavailable, _) => "skip (unavailable)",
     }
 }
@@ -704,20 +706,9 @@ async fn upgrade_agents(
     ssh: &jiji_config::Ssh,
     lock_sessions: &BTreeMap<String, Arc<SshSession>>,
     agent_reads: &BTreeMap<String, ComponentRead>,
+    reports: &BTreeMap<String, InstallReport>,
     ahead_names: &BTreeSet<String>,
 ) -> anyhow::Result<(ComponentOutcomes, Vec<String>)> {
-    let (binary_source, remote_install_script) = agent_distribution::resolve_agent_binary_source(
-        &config.project,
-        "jiji server upgrade requires the authoritative jiji agent",
-        |version| {
-            format!(
-                "No local jiji-agent binary found; installing jiji-agent v{version} from the \
-                 release on hosts that need it."
-            )
-        },
-    )
-    .await?;
-
     // The full set of hosts this run already holds a `HostRuntime` lock (and an open session)
     // on -- not just `targets` (which excludes `Ahead`/agent-`Unavailable` hosts): using the
     // narrower set here made `gather_membership_view`'s fast path skip an already-connected
@@ -761,60 +752,10 @@ async fn upgrade_agents(
         let status = read
             .map(|read| read.status)
             .unwrap_or(VersionStatus::Unknown);
-        // Only an `Outdated` host actually needs a binary change. `Local` source's re-upload for
-        // an already-`Current` host is a cheap local hash compare (no network dependency), so it
-        // stays harmless to keep; `Managed` source's equivalent is a remote script whose *first*
-        // action is an unconditional `curl` of the `.sha256` sidecar before it even checks
-        // whether the installed binary already matches -- running it for a `Current` host makes
-        // an otherwise no-op refresh depend on GitHub being reachable for no reason, since this
-        // CLI already knows the host is current from the `Health` RPC read that classified it.
-        let mut managed_binary_changed = false;
-        let binary_path = match (&binary_source, status) {
-            (
-                AgentBinarySource::Local(path),
-                VersionStatus::Current | VersionStatus::Outdated | VersionStatus::NotResponding,
-            ) => Some(path.clone()),
-            (
-                AgentBinarySource::Managed(_),
-                VersionStatus::Outdated | VersionStatus::NotResponding,
-            ) => {
-                let script = remote_install_script
-                    .as_ref()
-                    .expect("remote script is rendered whenever managed mode is used");
-                match session.execute(script).await {
-                    Ok(result) if result.success => {
-                        managed_binary_changed =
-                            agent_distribution::remote_install_script_changed_binary(
-                                &result.stdout,
-                            );
-                        None
-                    }
-                    Ok(result) => {
-                        outcomes.insert(
-                            name.clone(),
-                            Err(format!(
-                                "could not download the jiji agent from the release: {}",
-                                result.stderr.trim()
-                            )),
-                        );
-                        session.close().await;
-                        continue;
-                    }
-                    Err(error) => {
-                        outcomes.insert(name.clone(), Err(error.to_string()));
-                        session.close().await;
-                        continue;
-                    }
-                }
-            }
-            _ => None,
-        };
-
         let result = agent_install::ensure_agent(
             &session,
             config.builder.engine,
             &config.project,
-            binary_path.as_deref(),
             &mesh_config,
             &records,
         )
@@ -830,41 +771,30 @@ async fn upgrade_agents(
                 {
                     outcomes.insert(name.clone(), Err(error.to_string()));
                 } else {
-                    // `ensure_agent` is always called with `binary_path: None` in managed mode
-                    // (the script above already did any real install work), so its own
-                    // `AgentStatus` can't distinguish "the script just installed a new binary"
-                    // from "nothing needed to change" -- both come back as `AlreadyRunning`.
-                    // `managed_binary_changed` (from the script's own trailing marker) is the
-                    // only place that distinction still exists; without it, an outdated host
-                    // upgraded through managed mode was reported as merely "already current".
+                    let version = reports
+                        .get(&name)
+                        .map_or(crate::version_requirements::AGENT_BUILD_VERSION, |report| {
+                            report.version.as_str()
+                        });
                     let upgraded_detail = format!(
                         "upgraded {} -> v{}",
                         read.map(describe_found)
                             .unwrap_or_else(|| "unknown".to_string()),
-                        crate::version_requirements::AGENT_BUILD_VERSION
+                        version
                     );
-                    let binary_replaced = agent_result.binary_replaced || managed_binary_changed;
-                    let detail = match (status, agent_result.status) {
-                        (VersionStatus::NotResponding, _) if binary_replaced => format!(
-                            "reinstalled v{} and restarted",
-                            crate::version_requirements::AGENT_BUILD_VERSION
-                        ),
-                        (VersionStatus::NotResponding, _) => "restarted".to_string(),
-                        (VersionStatus::Outdated, agent_install::AgentStatus::Upgraded) => {
-                            upgraded_detail
+                    // Already replaced by `upgrade_hosts`, unless the host runs a newer one.
+                    let binary_replaced = agent_result.binary_replaced
+                        || reports
+                            .get(&name)
+                            .is_some_and(|report| report.upgraded_project(&config.project));
+                    let detail = match status {
+                        VersionStatus::NotResponding if binary_replaced => {
+                            format!("reinstalled v{version} and restarted")
                         }
-                        // Managed mode always reports `AlreadyRunning` (see above); the
-                        // script's own marker is the only evidence the binary was replaced.
-                        (VersionStatus::Outdated, _) if managed_binary_changed => upgraded_detail,
-                        (VersionStatus::Unknown, _) => {
-                            "has an unparseable version, config refreshed (binary not touched)"
-                                .to_string()
-                        }
-                        (_, agent_install::AgentStatus::Installed) => "installed".to_string(),
-                        (_, agent_install::AgentStatus::Upgraded) => "binary upgraded".to_string(),
-                        (_, agent_install::AgentStatus::AlreadyRunning) => {
-                            "already current, config refreshed".to_string()
-                        }
+                        VersionStatus::NotResponding => "restarted".to_string(),
+                        VersionStatus::Outdated => upgraded_detail,
+                        _ if binary_replaced => "binary upgraded".to_string(),
+                        _ => "already current, config refreshed".to_string(),
                     };
                     outcomes.insert(name.clone(), Ok(detail));
                 }
@@ -951,72 +881,95 @@ async fn upgrade_agents(
     Ok((outcomes, problems))
 }
 
-/// Applies proxy version-comparison results for `targets` (already filtered to reachable,
-/// non-`Unavailable`-proxy hosts): `Outdated` forces a recreate; `Current`/`Unknown` only refresh
-/// daemon config (`ensure_proxy`'s own `is_current_and_running` check decides whether a recreate is
-/// independently still needed, expected to be a no-op here); `Ahead` is skipped entirely -- no
-/// config refresh either, since recreating is the only path that re-applies daemon config today,
-/// and this command must never recreate an ahead-of-required proxy.
-async fn upgrade_proxies(
+/// Brings every project's agent on each host up to date and gives the shared proxy to the host
+/// agent. One host at a time, so a bad release stops at the first one it breaks.
+async fn upgrade_hosts(
     config: &Config,
-    targets: &[(String, NamedServer)],
-    lock_sessions: &BTreeMap<String, Arc<SshSession>>,
-    proxy_status: &BTreeMap<String, VersionStatus>,
-) -> anyhow::Result<ComponentOutcomes> {
-    let plan = NetworkPlanner::new()
-        .plan(config)
-        .map_err(|error| anyhow::anyhow!("Could not build the proxy network plan: {error}"))?;
-    let dns_enabled = plan.enabled;
-
-    let mut outcomes = BTreeMap::new();
-    for (name, _) in targets {
-        let status = proxy_status
-            .get(name)
-            .copied()
-            .unwrap_or(VersionStatus::Unknown);
-        if matches!(status, VersionStatus::Ahead) {
-            outcomes.insert(
+    targets: &BTreeMap<String, ComponentRead>,
+    sessions: &BTreeMap<String, Arc<SshSession>>,
+    binary_source: &AgentBinarySource,
+) -> (BTreeMap<String, InstallReport>, BTreeMap<String, String>) {
+    let mut reports = BTreeMap::new();
+    let mut errors: BTreeMap<String, String> = BTreeMap::new();
+    let mut failed_host: Option<&String> = None;
+    for name in targets.keys() {
+        if let Some(failed) = failed_host {
+            errors.insert(
                 name.clone(),
-                Ok("is ahead of required version, not upgraded".to_string()),
+                format!("not attempted, because {failed} failed"),
             );
             continue;
         }
-        let session = lock_sessions
-            .get(name)
-            .expect("locked session exists for a targeted host");
-        let server_plan = &plan.servers[name];
-        let network = if dns_enabled {
-            Some(proxy::ProxyNetwork {
-                bridge_name: server_plan.bridge_name.clone(),
-                bridge_interface: server_plan.bridge_interface.clone(),
-                proxy_address: server_plan.proxy_address,
-                dns_address: server_plan.dns_address,
-                public_host: proxy::parse_public_host(server_plan)?,
-            })
-        } else {
-            None
+        let Some(session) = sessions.get(name) else {
+            continue;
         };
-        let force = matches!(status, VersionStatus::Outdated);
-        match proxy::ensure_proxy(session, config.builder.engine, network, force).await {
-            Ok(ProxyStatus::AlreadyRunning) => {
-                outcomes.insert(name.clone(), Ok("already current".to_string()));
-            }
-            Ok(ProxyStatus::Started) => {
-                outcomes.insert(
-                    name.clone(),
-                    Ok(if force {
-                        format!("upgraded, now v{}", jiji_network::PROXY_VERSION)
-                    } else {
-                        "started".to_string()
-                    }),
-                );
+        match crate::host_agent::install(
+            session,
+            config.builder.engine,
+            &config.project,
+            binary_source,
+        )
+        .await
+        {
+            Ok(report) => {
+                for upgraded in &report.upgraded {
+                    Ui::result_ok(name, &format!("jiji-agent for {upgraded}"));
+                }
+                for warning in &report.warnings {
+                    Ui::result_warn(name, warning);
+                }
+                Ui::result_ok(name, &format!("host agent v{}", report.version));
+                reports.insert(name.clone(), report);
             }
             Err(error) => {
-                outcomes.insert(name.clone(), Err(error.to_string()));
+                Ui::result_error(name, &error.to_string());
+                failed_host = Some(name);
+                errors.insert(name.clone(), error.to_string());
             }
         }
     }
-    Ok(outcomes)
+    (reports, errors)
+}
+
+async fn check_proxies(
+    config: &Config,
+    reads: &BTreeMap<String, HostRead>,
+    reports: &BTreeMap<String, InstallReport>,
+    sessions: &BTreeMap<String, Arc<SshSession>>,
+) -> ComponentOutcomes {
+    let mut outcomes: ComponentOutcomes = BTreeMap::new();
+    for (name, read) in reads {
+        if matches!(read.agent.status, VersionStatus::Ahead) {
+            outcomes.insert(
+                name.clone(),
+                Ok("is managed by a newer jiji-agent, not touched".to_string()),
+            );
+            continue;
+        }
+        let (Some(_), Some(session)) = (reports.get(name), sessions.get(name)) else {
+            continue;
+        };
+        let ready =
+            crate::host_agent::wait_ready(session, config.builder.engine, &config.project).await;
+        outcomes.insert(
+            name.clone(),
+            ready
+                .map(|()| match read.proxy.status {
+                    VersionStatus::Outdated => {
+                        format!("upgraded, now v{}", jiji_network::PROXY_VERSION)
+                    }
+                    VersionStatus::Ahead => "is ahead of required version, not touched".to_string(),
+                    VersionStatus::Current | VersionStatus::Unknown => {
+                        "already current".to_string()
+                    }
+                    VersionStatus::NotResponding | VersionStatus::Unavailable => {
+                        "started".to_string()
+                    }
+                })
+                .map_err(|error| error.to_string()),
+        );
+    }
+    outcomes
 }
 
 #[cfg(test)]

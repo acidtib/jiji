@@ -149,6 +149,7 @@ impl server::Handler for TestServer {
                 .get(&format!("{command}#{occurrence}"))
                 .or_else(|| self.responses.get(&command))
                 .cloned()
+                .or_else(|| host_agent_response(&command))
                 .unwrap_or_else(|| success(""))
         };
 
@@ -205,6 +206,31 @@ fn success(stdout: &str) -> CannedResponse {
         stdout: stdout.to_string(),
         stderr: String::new(),
     }
+}
+
+const NO_HOST_AGENT: &str = "if [ -f /etc/systemd/system/jiji-host-agent.service ]; then date +%s; cat /etc/jiji/host/status.json 2>/dev/null || true; fi";
+
+/// What a host answers once the host agent has been installed and has connected the project.
+fn host_agent_response(command: &str) -> Option<CannedResponse> {
+    if command.contains(" host-install ") {
+        return Some(success(&format!(
+            "{{\"version\":\"{}\",\"upgraded\":[\"testproject: v0.0.1 -> v{}\"]}}\n",
+            env!("JIJI_AGENT_BUILD_VERSION"),
+            env!("JIJI_AGENT_BUILD_VERSION"),
+        )));
+    }
+    if command.contains("/releases/download/jiji-agent-v") {
+        return Some(success("/etc/jiji/host/staged/jiji-agent\n"));
+    }
+    command.contains("/etc/jiji/host/status.json").then(|| {
+        success(&format!(
+            "1000\n{{\"version\":\"{}\",\"proxy_version\":\"{}\",\"updated_at\":1000,\
+             \"projects\":[{{\"slug\":\"{}\"}}]}}\n",
+            env!("JIJI_AGENT_BUILD_VERSION"),
+            jiji_network::PROXY_VERSION,
+            jiji_network::systemd_unit_slug("testproject"),
+        ))
+    })
 }
 
 fn failure() -> CannedResponse {
@@ -465,7 +491,7 @@ async fn reports_an_already_installed_engine() {
         "stdout: {stdout}"
     );
     assert!(
-        stdout.contains("jiji-proxy configured and running"),
+        stdout.contains("jiji-proxy connected and running"),
         "stdout: {stdout}"
     );
     assert!(
@@ -529,17 +555,15 @@ async fn installs_the_jiji_agent_when_a_local_binary_is_available() {
         "expected agent directories to be created: {commands:?}"
     );
     assert!(
-        commands.contains(&format!(
-            "install -D -m 0755 /dev/stdin {}.new",
-            paths.binary_path.display()
-        )),
+        commands.contains(
+            &"install -D -m 0755 /dev/stdin /etc/jiji/host/staged/jiji-agent".to_string()
+        ),
         "expected the agent binary to be staged: {commands:?}"
     );
     assert!(
-        commands.iter().any(|c| c.contains(&format!(
-            "jiji_agent_self_test {}.new",
-            paths.binary_path.display()
-        ))),
+        commands
+            .iter()
+            .any(|c| c.contains("jiji_agent_self_test /etc/jiji/host/staged/jiji-agent")),
         "expected the staged agent binary to be self-tested before it is swapped in: {commands:?}"
     );
     assert!(
@@ -628,7 +652,7 @@ async fn missing_agent_binary_falls_back_to_remote_release_download() {
             c.contains("jiji-agent-linux-")
                 && c.contains("sha256sum")
                 && c.contains("releases/download/jiji-agent-v")
-                && c.contains(&paths.binary_path.display().to_string())
+                && c.contains("/etc/jiji/host/staged/jiji-agent")
         }),
         "expected the host-side release install script to be sent: {commands:?}"
     );
@@ -949,13 +973,13 @@ async fn filtered_setup_bootstraps_from_one_seed_without_reconciling_that_seed()
     assert!(
         !existing_commands
             .iter()
-            .any(|command| command == &format!("docker pull {}", jiji_network::image())),
+            .any(|command| command.contains(" host-install ")),
         "the host filter must still limit proxy setup: {existing_commands:?}"
     );
     assert!(
         new_commands
             .iter()
-            .any(|command| command == &format!("docker pull {}", jiji_network::image())),
+            .any(|command| command.contains(" host-install ")),
         "the selected host must receive proxy setup: {new_commands:?}"
     );
 }
@@ -1095,6 +1119,7 @@ async fn proxy_attach_accepts_a_concurrent_attach_by_the_agent() {
         server_plan.proxy_address, server_plan.bridge_name
     );
     let mut responses = HashMap::new();
+    responses.insert(NO_HOST_AGENT.to_string(), success(""));
     responses.insert(format!("{inspect}#1"), success("{}\n"));
     responses.insert(
         format!("{inspect}#2"),
@@ -1144,6 +1169,7 @@ async fn proxy_restart_forces_pull_remove_and_recreate() {
     let client_key =
         PrivateKey::random(&mut rng(), Algorithm::Ed25519).expect("generate client key");
     let mut responses = HashMap::new();
+    responses.insert(NO_HOST_AGENT.to_string(), success(""));
     responses.insert(
         "docker inspect jiji-proxy --format '{{.State.Status}}'".to_string(),
         success("running\n"),
@@ -1206,6 +1232,54 @@ async fn proxy_restart_forces_pull_remove_and_recreate() {
                 server_plan.proxy_address, server_plan.bridge_name
             )),
         "jiji-proxy should be attached to this project's bridge after recreation: {commands:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_restart_leaves_the_rebuild_to_the_host_agent() {
+    let client_key =
+        PrivateKey::random(&mut rng(), Algorithm::Ed25519).expect("generate client key");
+    let after_restart = host_agent_response("/etc/jiji/host/status.json").unwrap();
+    let mut responses = HashMap::new();
+    // Read before the restart, again for the restart time, then until a later pass shows up.
+    for read in ["#1", "#2"] {
+        responses.insert(format!("{NO_HOST_AGENT}{read}"), success("999\n{}\n"));
+    }
+    responses.insert(NO_HOST_AGENT.to_string(), after_restart);
+    let (addr, received, _stdin) =
+        spawn_test_server(client_key.public_key().clone(), responses).await;
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(
+        &key_path,
+        client_key
+            .to_openssh(LineEnding::LF)
+            .expect("encode key as openssh")
+            .as_bytes(),
+    )
+    .expect("write key file");
+    let config_path = write_config(dir.path(), addr, &key_path);
+
+    let output = run_jiji_proxy_restart(&config_path);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let commands = received.lock().expect("received mutex poisoned");
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.contains("docker container rm -f jiji-proxy")),
+        "{commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.contains("docker run --name jiji-proxy")
+                || command.contains("docker pull")),
+        "{commands:?}"
     );
 }
 

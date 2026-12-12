@@ -19,6 +19,7 @@ mod deploy_transaction;
 mod engine;
 mod env_resolution;
 mod health_check;
+mod host_agent;
 mod image_retention_reconcile;
 mod image_teardown;
 mod local_exec;

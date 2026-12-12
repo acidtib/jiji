@@ -52,6 +52,15 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         interval_secs: u64,
     },
+    /// Upgrades every older project agent on this host to this binary, then installs the host
+    /// agent and hands it the shared proxy. Undoes everything if any step fails.
+    HostInstall {
+        #[arg(long)]
+        engine: Engine,
+        /// The project running this command, whose own locks are expected.
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Prints the host agent's last reconcile result as JSON.
     HostStatus {
         #[arg(long, default_value = jiji_agent::host_agent::HOST_AGENT_DIR)]
@@ -164,6 +173,27 @@ async fn main() -> anyhow::Result<()> {
                 ) => Ok(()),
                 _ = wait_for_shutdown_signal() => Ok(()),
             }
+        }
+        Command::HostInstall { engine, project } => {
+            let install = jiji_agent::host_install::HostInstall {
+                engine,
+                binary: std::env::current_exe()?,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                agent_root: jiji_agent::paths::DEFAULT_ROOT.into(),
+                host_dir: jiji_agent::host_agent::HOST_AGENT_DIR.into(),
+                unit_dir: "/etc/systemd/system".into(),
+                systemctl: "systemctl".into(),
+                home: std::env::var_os("HOME")
+                    .unwrap_or_else(|| "/root".into())
+                    .into(),
+                own_project: project,
+                agent_timeout: Duration::from_secs(30),
+                proxy_timeout: Duration::from_secs(240),
+                lock_timeout: Duration::from_secs(120),
+            };
+            let report = install.run().await.map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
         }
         Command::HostStatus { host_dir } => {
             let path = jiji_agent::host_agent::status_path(&host_dir);
@@ -439,7 +469,6 @@ async fn run(
         engine,
         config.clone(),
         startup_candidates,
-        mesh_config_path.with_file_name(jiji_agent::paths::PROXY_ROUTES_FILE),
     ));
     let mut mesh = tokio::spawn(jiji_agent::runtime::run(config, Arc::clone(&store)));
     // Must complete before the API starts accepting `CronRun` requests (the plan's "Address

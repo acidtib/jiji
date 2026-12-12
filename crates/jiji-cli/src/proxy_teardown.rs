@@ -195,6 +195,8 @@ fn parse_removal(output: &str) -> Option<ProxyContainerOutcome> {
 struct SharedPaths<'a> {
     certs: &'a str,
     ingress_rules: &'a str,
+    host_unit: &'a str,
+    host_dir: &'a str,
 }
 
 impl Default for SharedPaths<'_> {
@@ -202,6 +204,8 @@ impl Default for SharedPaths<'_> {
         Self {
             certs: jiji_network::CERTS_DIR,
             ingress_rules: jiji_network::INGRESS_RULES_DIR,
+            host_unit: jiji_agent::host_agent::HOST_AGENT_UNIT_PATH,
+            host_dir: jiji_agent::host_agent::HOST_AGENT_DIR,
         }
     }
 }
@@ -231,16 +235,24 @@ fn remove_unused_proxy_script(
            exit 0\n\
          fi\n\
          containers=$({engine} ps --all --format '{{{{.Names}}}}')\n\
+         if [ -f {host_unit_path} ]; then\n\
+           systemctl disable --now {host_unit} >/dev/null 2>&1\n\
+           rm -f {host_unit_path}\n\
+           systemctl daemon-reload\n\
+         fi\n\
          removed={ABSENT_MARKER}\n\
          if printf '%s\\n' \"$containers\" | grep -qx {container}; then\n\
            {engine} container rm -f {container} >/dev/null\n\
            removed={REMOVED_MARKER}\n\
          fi\n\
-         rm -rf {certs}{remove_ingress}\n\
+         rm -rf {certs} {host_dir}{remove_ingress}\n\
          echo \"$removed\"",
         list_units = co_resident::LIST_AGENT_UNITS,
         container = jiji_network::CONTAINER_NAME,
         certs = paths.certs,
+        host_unit = jiji_agent::host_agent::HOST_AGENT_UNIT,
+        host_unit_path = paths.host_unit,
+        host_dir = paths.host_dir,
     )
 }
 
@@ -267,6 +279,8 @@ mod tests {
             std::fs::create_dir_all(host.path("bin")).unwrap();
             std::fs::create_dir_all(host.path("certs")).unwrap();
             std::fs::create_dir_all(host.path("ingress")).unwrap();
+            std::fs::create_dir_all(host.path("host")).unwrap();
+            std::fs::write(host.path("host-unit"), "unit").unwrap();
             std::fs::write(host.path("certs/shop.crt"), "cert").unwrap();
             std::fs::write(host.path("ingress/rules.nft"), "rules").unwrap();
             let lines = |values: &[&str], suffix: &str| -> String {
@@ -309,12 +323,16 @@ mod tests {
         fn command(&self) -> Command {
             let certs = self.path("certs").display().to_string();
             let ingress_rules = self.path("ingress").display().to_string();
+            let host_unit = self.path("host-unit").display().to_string();
+            let host_dir = self.path("host").display().to_string();
             let script = remove_unused_proxy_script(
                 ContainerEngine::Docker,
                 OWN_UNIT,
                 &SharedPaths {
                     certs: &certs,
                     ingress_rules: &ingress_rules,
+                    host_unit: &host_unit,
+                    host_dir: &host_dir,
                 },
             );
             let mut command = Command::new("sh");
@@ -341,6 +359,8 @@ mod tests {
             let exists = |path: &Path| path.exists();
             exists(&self.path("certs/shop.crt"))
                 && exists(&self.path("ingress/rules.nft"))
+                && exists(&self.path("host-unit"))
+                && exists(&self.path("host"))
                 && std::fs::read_to_string(self.path("containers")).unwrap() == "jiji-proxy\n"
         }
     }
@@ -410,6 +430,14 @@ mod tests {
         ));
         assert!(!host.path("certs").exists());
         assert!(!host.path("ingress/rules.nft").exists());
+    }
+
+    #[test]
+    fn the_last_project_removes_the_host_agent() {
+        let host = FakeHost::new(&[OWN_UNIT], &["jiji-proxy"]);
+        assert!(host.run().status.success());
+        assert!(!host.path("host-unit").exists());
+        assert!(!host.path("host").exists());
     }
 
     /// Both locks live in the ingress directory; unlinking one while it is held would let a second

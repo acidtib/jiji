@@ -10,7 +10,7 @@
 //! currently-attached address (jiji-proxy listens on every attached interface as one process, so
 //! any attached address reaches it) -- never a merged view of every project's routes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Mutex;
@@ -95,23 +95,6 @@ pub enum ProxyContainer {
     Busy,
     /// Running, but another agent keeps putting a different version back.
     Conflict(String),
-}
-
-/// A project agent's own pass over the shared proxy, for hosts without a host agent.
-pub async fn reconcile(
-    engine: Engine,
-    config: &MeshConfig,
-    tcp_routes: &[crate::runtime::TcpRouteSpec],
-) -> Result<(), String> {
-    let container = ensure_container(engine, &[config]).await?;
-    if container == ProxyContainer::Busy {
-        return Ok(());
-    }
-    connect_project(engine, config, tcp_routes).await?;
-    match container {
-        ProxyContainer::Conflict(conflict) => Err(conflict),
-        ProxyContainer::Ready | ProxyContainer::Busy => Ok(()),
-    }
 }
 
 /// The newest image seen on this host that this build does not pair with. Rebuilding a newer proxy
@@ -199,6 +182,8 @@ pub async fn connect_project(
     tcp_routes: &[crate::runtime::TcpRouteSpec],
 ) -> Result<(), String> {
     ensure_attached(engine, config).await?;
+    let pid = container_pid(engine).await?;
+    let address = default_route_address(pid).await?;
     // The desired listen_port set, not a live query against jiji-proxy's own route table:
     // `local_reconcile::reconcile_tcp_routes` (run every tick, same as this function) keeps
     // jiji-proxy's actual TCP routes converged to this exact same config-derived list, so it's
@@ -216,33 +201,21 @@ pub async fn connect_project(
     // HTTP lines go in the host-global table; TCP ports go in this project's own table so other
     // projects' agents never overwrite them.
     let tcp_table = jiji_network::tcp_ingress_table_name(&config.project_id);
-    let include_http = engine == Engine::Docker;
-    if include_http || !tcp_ports.is_empty() {
-        let public_host: Ipv4Addr = config
-            .local_runtime
-            .public_host
-            .parse()
-            .map_err(|error| format!("public_host is not a valid IPv4 address: {error}"))?;
-        let address = config.local_runtime.proxy_address;
-        if include_http {
-            apply_ingress_table(
-                INGRESS_TABLE,
-                &jiji_network::render_nftables(INGRESS_TABLE, address, public_host, true, &[]),
-            )
-            .await?;
-        }
-        apply_ingress_table(
-            &tcp_table,
-            &jiji_network::render_nftables(&tcp_table, address, public_host, false, &tcp_ports),
-        )
-        .await?;
-    } else {
+    if tcp_ports.is_empty() {
         // Best effort: absent when this project never had TCP routes.
         let _ = run("nft", &["delete", "table", "ip", &tcp_table]).await;
-    }
-    if !include_http {
-        // Podman never uses the global table; older agents left TCP ports in it.
-        let _ = run("nft", &["delete", "table", "ip", INGRESS_TABLE]).await;
+    } else {
+        apply_ingress_table(
+            &tcp_table,
+            &jiji_network::render_nftables(
+                &tcp_table,
+                address,
+                &[public_host(config)?],
+                false,
+                &tcp_ports,
+            ),
+        )
+        .await?;
     }
 
     // Unconditional on every engine, unlike the DNAT table above: jiji-proxy always listens on its
@@ -252,8 +225,7 @@ pub async fn connect_project(
     // *native* HTTP publish path was silently dropped the exact same way a TCP route's DNAT was,
     // not just traffic through our own added ingress table; see `render_forward_accept_script`'s
     // own doc comment).
-    let forward_script =
-        jiji_network::render_forward_accept_script(config.local_runtime.proxy_address, &tcp_ports);
+    let forward_script = jiji_network::render_forward_accept_script(address, &tcp_ports);
     crate::bridge_bringup::run_script(&forward_script).await?;
 
     // The host-side ingress rule above only rewrites the destination *address*, preserving a TCP
@@ -264,9 +236,66 @@ pub async fn connect_project(
     // from the container's separate one). Always re-applied here (even with an empty `tcp_ports`,
     // which just clears the table) so a route removed since the last tick doesn't leave a stale
     // in-netns rewrite behind.
-    let pid = container_pid(engine).await?;
     let relay_table = jiji_network::tcp_relay_table_name(&config.project_id);
     apply_relay_netns_nat(pid, &relay_table, &tcp_ports).await
+}
+
+fn public_host(config: &MeshConfig) -> Result<Ipv4Addr, String> {
+    config
+        .local_runtime
+        .public_host
+        .parse()
+        .map_err(|error| format!("public_host is not a valid IPv4 address: {error}"))
+}
+
+/// The host-global table for ports 80 and 443, covering the address each project knows the host
+/// by. Docker only; Podman publishes these ports itself.
+pub async fn apply_http_ingress(engine: Engine, projects: &[&MeshConfig]) -> Result<(), String> {
+    if engine != Engine::Docker {
+        // Older agents left TCP ports in it.
+        let _ = run("nft", &["delete", "table", "ip", INGRESS_TABLE]).await;
+        return Ok(());
+    }
+    let address = default_route_address(container_pid(engine).await?).await?;
+    let public_hosts: BTreeSet<Ipv4Addr> = projects
+        .iter()
+        .filter_map(|config| public_host(config).ok())
+        .collect();
+    let public_hosts: Vec<Ipv4Addr> = public_hosts.into_iter().collect();
+    apply_ingress_table(
+        INGRESS_TABLE,
+        &jiji_network::render_nftables(INGRESS_TABLE, address, &public_hosts, true, &[]),
+    )
+    .await
+}
+
+/// The proxy's own address on the interface it answers clients through.
+async fn default_route_address(pid: u32) -> Result<Ipv4Addr, String> {
+    let net = format!("--net=/proc/{pid}/ns/net");
+    let routes = output_of(
+        "nsenter",
+        &[&net, "--", "ip", "-4", "route", "show", "default"],
+    )
+    .await?;
+    let interface = word_after(&routes, "dev")
+        .ok_or_else(|| "jiji-proxy has no default route yet".to_string())?;
+    let addresses = output_of(
+        "nsenter",
+        &[
+            &net, "--", "ip", "-4", "-o", "addr", "show", "dev", interface,
+        ],
+    )
+    .await?;
+    word_after(&addresses, "inet")
+        .and_then(|address| address.split('/').next()?.parse().ok())
+        .ok_or_else(|| format!("jiji-proxy has no IPv4 address on {interface}"))
+}
+
+fn word_after<'a>(output: &'a str, key: &str) -> Option<&'a str> {
+    output
+        .split_whitespace()
+        .skip_while(|word| *word != key)
+        .nth(1)
 }
 
 pub async fn network_exists(engine: Engine, network: &str) -> Result<bool, String> {
@@ -413,7 +442,7 @@ where
 }
 
 async fn remove_container(engine: Engine) -> Result<(), String> {
-    match run(engine.as_str(), &["container", "rm", "-f", CONTAINER_NAME]).await {
+    match run_shell(&jiji_network::render_remove_command(engine_kind(engine))).await {
         Err(error) if !jiji_network::is_missing_container_error(&error) => {
             Err(format!("could not replace jiji-proxy: {error}"))
         }
@@ -608,6 +637,15 @@ async fn run_shell(command: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_default_route_and_its_address_are_read() {
+        let routes = "default via 100.112.0.1 dev eth0 \ndefault via 100.100.0.1 dev eth1 \n";
+        assert_eq!(word_after(routes, "dev"), Some("eth0"));
+        let addresses = "2: eth0    inet 100.112.0.3/21 brd 100.112.7.255 scope global eth0";
+        assert_eq!(word_after(addresses, "inet"), Some("100.112.0.3/21"));
+        assert_eq!(word_after("", "dev"), None);
+    }
 
     #[test]
     fn a_few_recreations_do_not_trip_the_guard() {

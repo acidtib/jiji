@@ -14,13 +14,12 @@ use jiji_network::{NetworkPlan, NetworkPlanner};
 use jiji_ssh::{SshPool, SshSession};
 use jiji_tui::Ui;
 
-use crate::agent_distribution::{self, AgentBinarySource};
+use crate::agent_distribution;
 use crate::agent_install;
 use crate::audit::{self, AuditStatus};
 use crate::commands::network;
 use crate::engine::{self, EngineStatus};
 use crate::lock::{LockRequest, LockScope};
-use crate::proxy::{self, ProxyStatus};
 use crate::ssh_adapter;
 
 const SSH_REFUSAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(31);
@@ -742,8 +741,7 @@ async fn setup_agents(
     // Local discovery (env override, sibling binary) still wins; otherwise fall back to a
     // host-side install script that downloads the matching-version agent from the GitHub
     // release, verified by sha256, on each remote host being set up.
-    let (binary_source, remote_install_script) = agent_distribution::resolve_agent_binary_source(
-        &config.project,
+    let binary_source = agent_distribution::resolve_agent_binary_source(
         "Phase 3 requires the authoritative jiji agent",
         |version| {
             format!(
@@ -810,35 +808,39 @@ async fn setup_agents(
 
     // Pass 2: install, now that every target's record is folded into `records`.
     for (name, session, mesh_config) in prepared {
-        let binary_path = match &binary_source {
-            AgentBinarySource::Local(path) => Some(path.clone()),
-            AgentBinarySource::Managed(_) => {
-                let script = remote_install_script
-                    .as_ref()
-                    .expect("remote script is rendered whenever managed mode is used");
-                let result = session.execute(script).await?;
-                if !result.success {
-                    failures.push((
-                        name.clone(),
-                        format!(
-                            "could not download the jiji agent from the release: {}",
-                            result.stderr.trim()
-                        ),
-                    ));
-                    session.close().await;
-                    continue;
-                }
-                None
-            }
-        };
         if let Some(handle) = &progress {
             handle.set_status(&name, "agent: installing");
+        }
+        match crate::host_agent::install(
+            &session,
+            config.builder.engine,
+            &config.project,
+            &binary_source,
+        )
+        .await
+        {
+            Ok(report) => {
+                for upgraded in &report.upgraded {
+                    Ui::say(&format!("{name}: upgraded jiji-agent for {upgraded}"), 1);
+                }
+                for warning in &report.warnings {
+                    Ui::result_warn(&name, warning);
+                }
+            }
+            Err(error) => {
+                Ui::error(&format!("{name}: {error}"));
+                if let Some(handle) = &progress {
+                    handle.set_status(&name, &format!("agent failed: {error}"));
+                }
+                failures.push((name.clone(), error.to_string()));
+                session.close().await;
+                continue;
+            }
         }
         let agent_ready = match agent_install::ensure_agent(
             &session,
             config.builder.engine,
             &config.project,
-            binary_path.as_deref(),
             &mesh_config,
             &records,
         )
@@ -936,11 +938,6 @@ async fn setup_proxies(
     started_at: std::time::Instant,
     progress: Option<jiji_tui::ServerSetupProgressHandle>,
 ) -> anyhow::Result<()> {
-    let plan = NetworkPlanner::new()
-        .plan(config)
-        .map_err(|error| anyhow::anyhow!("Could not build the proxy network plan: {error}"))?;
-    let dns_enabled = plan.enabled;
-
     Ui::section("Configuring Jiji Proxy:");
     let pool = SshPool::new(ssh.max_concurrent_starts as usize);
     let mut connect_operations = Vec::with_capacity(servers.len());
@@ -969,51 +966,11 @@ async fn setup_proxies(
         if let Some(handle) = &progress {
             handle.set_status(name, "proxy: configuring");
         }
-        let server_plan = &plan.servers[name];
-        let network = if dns_enabled {
-            Some(proxy::ProxyNetwork {
-                bridge_name: server_plan.bridge_name.clone(),
-                bridge_interface: server_plan.bridge_interface.clone(),
-                proxy_address: server_plan.proxy_address,
-                dns_address: server_plan.dns_address,
-                public_host: proxy::parse_public_host(server_plan)?,
-            })
-        } else {
-            None
-        };
-        // Written here, not earlier: engine install, network setup, and agent install each
-        // already bailed the whole command on any per-host failure before reaching this final
-        // phase, so a host that gets this far already succeeded at every earlier step -- this
-        // proxy result is the last thing standing between "setup succeeded" and "setup failed"
-        // for this host. Kept last deliberately: `ensure_proxy`'s own minimum-version check
-        // (`version_requirements::MIN_PROXY_VERSION`) fails on a stale-but-already-running proxy
-        // container without recreating it (recreating a host-global, multi-tenant container is
-        // `jiji proxy restart`'s job, never an implicit side effect here) -- if this ran before
-        // agent install, that failure would block the agent from ever being updated in the same
-        // run.
-        match proxy::ensure_proxy(&session, config.builder.engine, network, false).await {
-            Ok(ProxyStatus::AlreadyRunning) => {
-                Ui::say(
-                    &format!("{name}: jiji-proxy already configured and running"),
-                    1,
-                );
-                if let Some(handle) = &progress {
-                    handle.mark_success(name, "proxy already running");
-                }
-                audit::record(
-                    &session,
-                    &config.project,
-                    "server_setup",
-                    AuditStatus::Success,
-                    "engine, network, agent, and jiji-proxy configured",
-                    Some(&LockScope::HostRuntime.to_string()),
-                    None,
-                    Some(started_at.elapsed()),
-                )
-                .await;
-            }
-            Ok(ProxyStatus::Started) => {
-                Ui::say(&format!("{name}: jiji-proxy configured and running"), 1);
+        let proxy_result =
+            crate::host_agent::wait_ready(&session, config.builder.engine, &config.project).await;
+        match proxy_result {
+            Ok(()) => {
+                Ui::say(&format!("{name}: jiji-proxy connected and running"), 1);
                 if let Some(handle) = &progress {
                     handle.mark_success(name, "proxy configured");
                 }
