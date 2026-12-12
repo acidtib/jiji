@@ -292,6 +292,11 @@ as described below.
   remove one.
 - A project it cannot read, or whose bridge does not exist yet, is reported
   without blocking the others.
+- A new proxy container starts on the first project bridge that accepts it, so
+  one broken bridge does not keep the proxy down for the rest.
+- A project agent that rebuilds its bridge restarts only its own containers.
+  The owner of the proxy notices that the proxy has no port on the new bridge
+  and reconnects it, at most once a minute per network.
 - It repairs missing routes and never removes a live one. An older CLI can
   apply a route without recording it in `proxy-routes.json`.
 - `jiji-agent host-status` prints the result of its last pass.
@@ -302,7 +307,8 @@ Each agent reconciles jiji-proxy to the image its own build pairs with, with
 two limits:
 
 - It never replaces a newer proxy (`ProxyState::Newer`, jiji-agent v0.7.4 and
-  later), so among current agents the newest image wins and stays.
+  later), so among current agents the newest image wins and stays. A stopped
+  newer proxy is started, or rebuilt from its own image if it cannot start.
 - Agents older than v0.7.4 replace any proxy that differs from theirs. Next to
   a newer agent, that flips the container between two images on every tick.
   A newer agent that has replaced a running proxy 3 times within 10 minutes

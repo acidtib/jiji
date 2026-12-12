@@ -84,14 +84,19 @@ pub async fn ensure_proxy(
     };
     // A newer proxy was installed by another project on this host; replacing it, or rewriting
     // its config, would downgrade every project sharing it.
-    if state != ProxyState::Newer {
+    if !matches!(state, ProxyState::Newer | ProxyState::NewerStopped) {
         upload_daemon_config(session).await?;
     }
-    let status = if state == ProxyState::Replace {
-        recreate(session, engine, &fingerprint, network.as_ref()).await?;
-        ProxyStatus::Started
-    } else {
-        ProxyStatus::AlreadyRunning
+    let status = match state {
+        ProxyState::Replace => {
+            recreate(session, engine, &fingerprint, network.as_ref()).await?;
+            ProxyStatus::Started
+        }
+        ProxyState::NewerStopped => {
+            start_newer(session, engine).await?;
+            ProxyStatus::Started
+        }
+        ProxyState::Current | ProxyState::Newer => ProxyStatus::AlreadyRunning,
     };
 
     // Always idempotent, even right after `recreate` attached this exact network as primary --
@@ -172,8 +177,12 @@ async fn recreate(
         bridge_name: &network.bridge_name,
         proxy_address: network.proxy_address,
     });
-    let run_command =
-        jiji_network::render_run_command(engine_kind(engine), run_network.as_ref(), fingerprint);
+    let run_command = jiji_network::render_run_command(
+        engine_kind(engine),
+        run_network.as_ref(),
+        fingerprint,
+        &jiji_network::image(),
+    );
     // Removing and recreating the container is wrapped in the exact same host-local flock
     // jiji-agent's own `host_lease` module uses (`crates/jiji-agent/src/host_lease.rs`), as one
     // combined remote shell invocation rather than two separate SSH round-trips -- confirmed live:
@@ -200,6 +209,20 @@ async fn recreate(
             session.host(),
             result.stderr.trim(),
             CONTAINER_NAME
+        );
+    }
+    wait_until_running(session, engine).await
+}
+
+async fn start_newer(session: &SshSession, engine: ContainerEngine) -> anyhow::Result<()> {
+    let result = session
+        .execute(&format!("{engine} start {CONTAINER_NAME}"))
+        .await?;
+    if !result.success {
+        anyhow::bail!(
+            "jiji-proxy on {} is stopped, newer than this jiji expects, and could not be started: {}. Run `jiji update`, then retry the command.",
+            session.host(),
+            result.stderr.trim()
         );
     }
     wait_until_running(session, engine).await

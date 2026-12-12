@@ -10,7 +10,7 @@
 //! currently-attached address (jiji-proxy listens on every attached interface as one process, so
 //! any attached address reaches it) -- never a merged view of every project's routes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Mutex;
@@ -103,7 +103,7 @@ pub async fn reconcile(
     config: &MeshConfig,
     tcp_routes: &[crate::runtime::TcpRouteSpec],
 ) -> Result<(), String> {
-    let container = ensure_container(engine, config).await?;
+    let container = ensure_container(engine, &[config]).await?;
     if container == ProxyContainer::Busy {
         return Ok(());
     }
@@ -114,52 +114,81 @@ pub async fn reconcile(
     }
 }
 
-/// Creates or replaces the shared container when needed. `config` supplies the bridge a new
-/// container starts on.
+/// The newest image seen on this host that this build does not pair with. Rebuilding a newer proxy
+/// removes it first, so a rebuild that fails must not fall back to this build's older image.
+static NEWER_IMAGE: Mutex<Option<String>> = Mutex::new(None);
+
+fn newer_image() -> Result<std::sync::MutexGuard<'static, Option<String>>, String> {
+    NEWER_IMAGE
+        .lock()
+        .map_err(|_| "newer proxy image lock poisoned".to_string())
+}
+
+/// Starts, creates or replaces the shared container when needed. A new container starts on the
+/// first of `projects` whose bridge accepts it, so one broken bridge cannot keep the proxy down.
 pub async fn ensure_container(
     engine: Engine,
-    config: &MeshConfig,
+    projects: &[&MeshConfig],
 ) -> Result<ProxyContainer, String> {
     let fingerprint = jiji_network::config_fingerprint(engine_kind(engine));
     let state = proxy_state(engine, &fingerprint).await?.state;
-    // A newer proxy belongs to another project's newer agent; its config is not ours to rewrite.
-    // Otherwise the config must be in place before `recreate` mounts CONFIG_DIR read-only.
-    if state != ProxyState::Newer {
-        upload_daemon_config()?;
-    }
     // Attempt the lease even when the proxy is current. This lets an upgraded agent recover an
     // old lock inode retained by a Podman helper after a CLI-driven restart. A healthy proxy would
     // otherwise never enter the replacement branch, so the stale lease would remain indefinitely.
     let lease = host_lease::try_acquire(Path::new(host_lease::DEFAULT_PATH))
         .map_err(|error| format!("could not acquire the host proxy lease: {error}"))?;
-    let mut conflict = None;
-    if state == ProxyState::Replace {
-        let Some(_guard) = lease.as_ref() else {
-            return Ok(ProxyContainer::Busy);
-        };
-        // Re-check now that the lease is held: another project's agent may have already
-        // created/recreated it between the check above and acquiring the lease.
-        let inspected = proxy_state(engine, &fingerprint).await?;
-        if inspected.state == ProxyState::Replace {
+    if state == ProxyState::Current {
+        upload_daemon_config()?;
+        return Ok(ProxyContainer::Ready);
+    }
+    if state == ProxyState::Newer {
+        return Ok(ProxyContainer::Ready);
+    }
+    let Some(_guard) = lease.as_ref() else {
+        return Ok(ProxyContainer::Busy);
+    };
+    // Re-check now that the lease is held: another process may have already created or recreated
+    // it between the check above and acquiring the lease.
+    let inspected = proxy_state(engine, &fingerprint).await?;
+    match inspected.state {
+        ProxyState::Current | ProxyState::Newer => {}
+        ProxyState::NewerStopped => {
+            if let Err(error) = run(engine.as_str(), &["start", CONTAINER_NAME]).await {
+                tracing::warn!(%error, image = %inspected.image, "stopped jiji-proxy could not be started, recreating it at the same version");
+                recreate(engine, &fingerprint, &inspected.image, projects).await?;
+            } else {
+                wait_until_running(engine).await?;
+            }
+        }
+        ProxyState::Replace => {
+            let kept = newer_image()?.clone().filter(|_| !inspected.exists);
             let allowed = RECREATIONS
                 .lock()
                 .map_err(|_| "proxy recreation guard lock poisoned".to_string())?
                 .allows_replacing(inspected.running);
-            if allowed {
-                recreate(engine, &fingerprint, config).await?;
-                if inspected.running {
-                    RECREATIONS
-                        .lock()
-                        .map_err(|_| "proxy recreation guard lock poisoned".to_string())?
-                        .record(Instant::now());
-                }
+            if !allowed {
+                return Ok(ProxyContainer::Conflict(recreation_conflict(
+                    &inspected.image,
+                )));
+            }
+            if let Some(image) = kept {
+                recreate(engine, &fingerprint, &image, projects).await?;
             } else {
-                conflict = Some(recreation_conflict(&inspected.image));
+                // Must be in place before `recreate` mounts CONFIG_DIR read-only.
+                upload_daemon_config()?;
+                let image = image();
+                run(engine.as_str(), &["pull", &image]).await?;
+                recreate(engine, &fingerprint, &image, projects).await?;
+            }
+            if inspected.running {
+                RECREATIONS
+                    .lock()
+                    .map_err(|_| "proxy recreation guard lock poisoned".to_string())?
+                    .record(Instant::now());
             }
         }
     }
-    drop(lease);
-    Ok(conflict.map_or(ProxyContainer::Ready, ProxyContainer::Conflict))
+    Ok(ProxyContainer::Ready)
 }
 
 /// Attaches the proxy to one project's bridge and applies that project's ingress rules. Never
@@ -291,6 +320,7 @@ fn upload_daemon_config() -> Result<(), String> {
 
 struct InspectedProxy {
     state: ProxyState,
+    exists: bool,
     running: bool,
     image: String,
 }
@@ -309,39 +339,86 @@ async fn proxy_state(engine: Engine, fingerprint: &str) -> Result<InspectedProxy
     let inspect = String::from_utf8_lossy(&output.stdout);
     let inspect = output.status.success().then_some(inspect.trim());
     let mut fields = inspect.unwrap_or_default().split_whitespace();
-    Ok(InspectedProxy {
+    let inspected = InspectedProxy {
         state: classify_proxy(inspect, fingerprint),
+        exists: inspect.is_some(),
         running: fields.next() == Some("running"),
         image: fields.nth(1).unwrap_or("an unknown image").to_string(),
-    })
+    };
+    match inspected.state {
+        ProxyState::Newer | ProxyState::NewerStopped => {
+            *newer_image()? = Some(inspected.image.clone());
+        }
+        ProxyState::Current => *newer_image()? = None,
+        ProxyState::Replace => {}
+    }
+    Ok(inspected)
 }
 
-async fn recreate(engine: Engine, fingerprint: &str, config: &MeshConfig) -> Result<(), String> {
+async fn recreate(
+    engine: Engine,
+    fingerprint: &str,
+    image: &str,
+    projects: &[&MeshConfig],
+) -> Result<(), String> {
     std::fs::create_dir_all(jiji_network::CERTS_DIR).map_err(|error| error.to_string())?;
-    run(engine.as_str(), &["pull", &image()]).await?;
-
-    let remove = Command::new(engine.as_str())
-        .args(["container", "rm", "-f", CONTAINER_NAME])
-        .output()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !remove.status.success()
-        && !jiji_network::is_missing_container_error(&String::from_utf8_lossy(&remove.stderr))
-    {
-        return Err(format!(
-            "could not replace jiji-proxy: {}",
-            String::from_utf8_lossy(&remove.stderr).trim()
-        ));
-    }
-
-    let network = ProxyRunNetwork {
-        bridge_name: &config.local_runtime.bridge_network,
-        proxy_address: config.local_runtime.proxy_address,
-    };
-    let command =
-        jiji_network::render_run_command(engine_kind(engine), Some(&network), fingerprint);
-    run_shell(&command).await?;
+    let networks: Vec<ProxyRunNetwork> = projects
+        .iter()
+        .map(|config| ProxyRunNetwork {
+            bridge_name: &config.local_runtime.bridge_network,
+            proxy_address: config.local_runtime.proxy_address,
+        })
+        .collect();
+    on_first_usable_network(&networks, |network| {
+        let command = jiji_network::render_run_command(
+            engine_kind(engine),
+            Some(network),
+            fingerprint,
+            image,
+        );
+        async move {
+            // Also clears what a failed attempt on the previous network left behind.
+            remove_container(engine).await?;
+            run_shell(&command).await
+        }
+    })
+    .await?;
     wait_until_running(engine).await
+}
+
+/// Runs `create` for each network until one succeeds. The engine's errors do not reliably say
+/// whether the network was at fault, so every network is tried.
+async fn on_first_usable_network<'a, F, Fut>(
+    networks: &'a [ProxyRunNetwork<'a>],
+    create: F,
+) -> Result<(), String>
+where
+    F: Fn(&'a ProxyRunNetwork<'a>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut errors = Vec::new();
+    for network in networks {
+        match create(network).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(network = %network.bridge_name, %error, "jiji-proxy could not start on this network");
+                errors.push(format!("on {}: {error}", network.bridge_name));
+            }
+        }
+    }
+    Err(format!(
+        "could not start jiji-proxy on any project network ({})",
+        errors.join("; ")
+    ))
+}
+
+async fn remove_container(engine: Engine) -> Result<(), String> {
+    match run(engine.as_str(), &["container", "rm", "-f", CONTAINER_NAME]).await {
+        Err(error) if !jiji_network::is_missing_container_error(&error) => {
+            Err(format!("could not replace jiji-proxy: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn wait_until_running(engine: Engine) -> Result<(), String> {
@@ -384,13 +461,17 @@ async fn ensure_attached(engine: Engine, config: &MeshConfig) -> Result<(), Stri
         jiji_network::attached_address(&networks, &config.local_runtime.bridge_network)
     {
         if existing == config.local_runtime.proxy_address {
-            return Ok(());
+            return repair_stale_attachment(engine, config).await;
         }
         return Err(format!(
             "jiji-proxy is already attached to '{}' with address {existing}, expected {}",
             config.local_runtime.bridge_network, config.local_runtime.proxy_address
         ));
     }
+    connect(engine, config).await
+}
+
+async fn connect(engine: Engine, config: &MeshConfig) -> Result<(), String> {
     run(
         engine.as_str(),
         &[
@@ -403,6 +484,82 @@ async fn ensure_attached(engine: Engine, config: &MeshConfig) -> Result<(), Stri
         ],
     )
     .await
+}
+
+/// Minimum time between two repairs of one network's attachment, since each briefly disconnects it.
+const REATTACH_INTERVAL: Duration = Duration::from_secs(60);
+static REATTACHED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+
+/// Rebuilding a deleted bridge leaves the engine reporting an attachment whose interface is no
+/// longer a port of that bridge. Reconnecting makes the engine create a new one.
+async fn repair_stale_attachment(engine: Engine, config: &MeshConfig) -> Result<(), String> {
+    if attached_to_live_bridge(engine, config).await? {
+        return Ok(());
+    }
+    let network = &config.local_runtime.bridge_network;
+    {
+        let mut reattached = REATTACHED
+            .lock()
+            .map_err(|_| "proxy reattachment lock poisoned".to_string())?;
+        if reattached
+            .get(network)
+            .is_some_and(|at| at.elapsed() < REATTACH_INTERVAL)
+        {
+            return Err(format!(
+                "jiji-proxy is still not connected to bridge {} after reattaching it; retrying within {} seconds",
+                config.local_runtime.bridge_interface,
+                REATTACH_INTERVAL.as_secs()
+            ));
+        }
+        reattached.insert(network.clone(), Instant::now());
+    }
+    tracing::warn!(%network, "jiji-proxy lost its bridge port, reattaching it");
+    run(
+        engine.as_str(),
+        &["network", "disconnect", "--force", network, CONTAINER_NAME],
+    )
+    .await?;
+    connect(engine, config).await
+}
+
+async fn attached_to_live_bridge(engine: Engine, config: &MeshConfig) -> Result<bool, String> {
+    let bridge = &config.local_runtime.bridge_interface;
+    let ports = output_of("ip", &["-o", "link", "show", "master", bridge])
+        .await
+        .map_err(|error| {
+            format!("bridge {bridge} is not up; this project's jiji-agent creates it: {error}")
+        })?;
+    let namespace = format!("--net=/proc/{}/ns/net", container_pid(engine).await?);
+    let address = format!("{}/32", config.local_runtime.proxy_address);
+    let addresses = output_of(
+        "nsenter",
+        &[
+            &namespace, "ip", "-o", "-4", "address", "show", "to", &address,
+        ],
+    )
+    .await?;
+    let Some(interface) = addresses.split_whitespace().nth(1) else {
+        return Ok(false);
+    };
+    let link = output_of(
+        "nsenter",
+        &[&namespace, "ip", "-o", "link", "show", "dev", interface],
+    )
+    .await?;
+    Ok(peer_index(&link).is_some_and(|peer| link_indices(&ports).any(|index| index == peer)))
+}
+
+/// Interface indices from `ip -o link show` lines such as `57: veth1a2b@if2: <BROADCAST,...`.
+fn link_indices(output: &str) -> impl Iterator<Item = u32> + '_ {
+    output
+        .lines()
+        .filter_map(|line| line.split(':').next()?.trim().parse().ok())
+}
+
+/// The other end of a veth pair: 57 for `2: eth0@if57: <BROADCAST,...`.
+fn peer_index(link: &str) -> Option<u32> {
+    let name = link.split_whitespace().nth(1)?;
+    name.trim_end_matches(':').split_once("@if")?.1.parse().ok()
 }
 
 async fn apply_ingress_table(table: &str, ruleset: &str) -> Result<(), String> {
@@ -418,13 +575,17 @@ async fn apply_ingress_table(table: &str, ruleset: &str) -> Result<(), String> {
 }
 
 async fn run(binary: &str, args: &[&str]) -> Result<(), String> {
+    output_of(binary, args).await.map(|_| ())
+}
+
+async fn output_of(binary: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(binary)
         .args(args)
         .output()
         .await
         .map_err(|error| format!("could not run {binary}: {error}"))?;
     if output.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
@@ -486,6 +647,57 @@ mod tests {
         let message = recreation_conflict("ghcr.io/acidtib/jiji-proxy:v0.6.1");
         assert!(message.contains("v0.6.1"));
         assert!(message.contains("jiji server upgrade"));
+    }
+
+    fn network(name: &str) -> ProxyRunNetwork<'_> {
+        ProxyRunNetwork {
+            bridge_name: name,
+            proxy_address: Ipv4Addr::new(10, 0, 0, 2),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_first_network_does_not_stop_the_proxy_starting_on_the_second() {
+        let networks = [network("broken"), network("healthy"), network("unused")];
+        let attempts = Mutex::new(Vec::new());
+        let result = on_first_usable_network(&networks, |network| {
+            attempts.lock().unwrap().push(network.bridge_name);
+            async move {
+                if network.bridge_name == "broken" {
+                    Err("address already in use".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(*attempts.lock().unwrap(), ["broken", "healthy"]);
+    }
+
+    #[tokio::test]
+    async fn every_networks_error_is_reported_when_none_works() {
+        let networks = [network("one"), network("two")];
+        let error = on_first_usable_network(&networks, |network| async move {
+            Err(format!("{} failed", network.bridge_name))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("on one: one failed"), "{error}");
+        assert!(error.contains("on two: two failed"), "{error}");
+    }
+
+    #[test]
+    fn a_veth_is_matched_to_its_bridge_port_by_index() {
+        let ports = "57: veth1a2b@if2: <BROADCAST,MULTICAST,UP> mtu 1420 master jiji0\n\
+                     61: veth3c4d@if3: <BROADCAST,MULTICAST,UP> mtu 1420 master jiji0\n";
+        assert_eq!(link_indices(ports).collect::<Vec<_>>(), [57, 61]);
+        assert_eq!(
+            peer_index("3: eth1@if61: <BROADCAST,UP> mtu 1420"),
+            Some(61)
+        );
+        assert_eq!(peer_index("1: lo: <LOOPBACK,UP> mtu 65536"), None);
+        assert_eq!(link_indices("").count(), 0);
     }
 
     #[test]

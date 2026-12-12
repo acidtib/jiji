@@ -156,7 +156,7 @@ pub async fn reconcile_once(
     if bridge_rebuilt {
         outcomes.push(RepairOutcome {
             component: "bridge_runtime_attachments",
-            result: repair_runtime_attachments(engine, config).await,
+            result: restart_managed_containers(engine, config).await,
         });
     }
     outcomes.push(RepairOutcome {
@@ -793,34 +793,10 @@ async fn ensure_bridge_and_dns(engine: Engine, config: &MeshConfig) -> Result<bo
     }
 }
 
-async fn repair_runtime_attachments(engine: Engine, config: &MeshConfig) -> Result<(), String> {
-    // A deleted kernel bridge leaves Podman/Docker's persisted network metadata intact. Merely
-    // recreating the bridge therefore makes `inspect` report healthy attachments whose veth
-    // devices no longer exist. Recreate this project's shared-proxy attachment and restart only
-    // this project's managed containers so the engine materializes fresh veth pairs.
-    let _ = Command::new(engine.as_str())
-        .args([
-            "network",
-            "disconnect",
-            "--force",
-            &config.local_runtime.bridge_network,
-            jiji_network::CONTAINER_NAME,
-        ])
-        .output()
-        .await;
-    command_required(
-        engine.as_str(),
-        &[
-            "network",
-            "connect",
-            "--ip",
-            &config.local_runtime.proxy_address.to_string(),
-            &config.local_runtime.bridge_network,
-            jiji_network::CONTAINER_NAME,
-        ],
-    )
-    .await?;
-
+/// Rebuilding a deleted bridge leaves the engine's network metadata intact, so containers still
+/// look attached although their interfaces are gone. Restarting them makes the engine create new
+/// ones. The proxy's own attachment is repaired by whichever agent owns the proxy.
+async fn restart_managed_containers(engine: Engine, config: &MeshConfig) -> Result<(), String> {
     let observations = match discovery::discover(engine, &config.project_id).await {
         DiscoveryOutcome::Observed(observations) => observations,
         DiscoveryOutcome::EngineUnavailable(error) | DiscoveryOutcome::EngineError(error) => {

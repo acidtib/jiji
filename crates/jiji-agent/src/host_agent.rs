@@ -172,12 +172,13 @@ async fn reconcile_once(engine: Engine, agent_root: &Path) -> HostStatus {
             }),
         }
     }
-    let Some(first) = ready.first() else {
+    if ready.is_empty() {
         sort_projects(&mut status);
         return status;
-    };
+    }
 
-    match proxy_bringup::ensure_container(engine, &first.config).await {
+    let configs: Vec<&MeshConfig> = ready.iter().map(|project| &project.config).collect();
+    match proxy_bringup::ensure_container(engine, &configs).await {
         Ok(ProxyContainer::Ready) => {}
         Ok(ProxyContainer::Busy) => {
             status.proxy_error = Some("another process is replacing jiji-proxy".to_string());
