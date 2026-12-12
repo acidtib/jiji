@@ -160,7 +160,7 @@ pub async fn ensure_agent(
         &serde_json::to_string(membership)?,
     )
     .await?;
-    write_remote_text(session, "0644", &paths.unit_path, &unit).await?;
+    register_unit(session, &paths.unit_path, &unit).await?;
     crate::proxy_routes::write_route_specs(
         session,
         project,
@@ -324,6 +324,27 @@ pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The unit file is what marks this project as a user of the shared proxy, so it is written under
+/// the host lease: another project's teardown sees it or has finished removing the proxy.
+async fn register_unit(session: &SshSession, path: &Path, unit: &str) -> anyhow::Result<()> {
+    let command = crate::proxy::under_host_lease(&format!(
+        "install -D -m 0644 /dev/stdin {}",
+        path.display()
+    ));
+    let result = session
+        .execute_with_input(&command, unit.as_bytes())
+        .await?;
+    if !result.success {
+        anyhow::bail!(
+            "Could not write {} on {}: {}",
+            path.display(),
+            session.host(),
+            result.stderr.trim()
+        );
+    }
+    Ok(())
 }
 
 async fn write_remote_bytes(

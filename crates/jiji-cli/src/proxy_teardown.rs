@@ -2,7 +2,7 @@ use jiji_config::{Config, ContainerEngine};
 use jiji_ssh::SshSession;
 
 use crate::proxy_routes::{RouteSummary, TcpRouteSummary};
-use crate::{container_ops, proxy_ingress, proxy_routes};
+use crate::{co_resident, container_ops, proxy_ingress, proxy_routes};
 
 /// Every `(host, path_prefix)` route a proxy-enabled service in this project would register,
 /// computed purely from config. Unlike kamal-proxy's `{project}-{service}-{port}` route names
@@ -131,14 +131,17 @@ pub enum ProxyContainerOutcome {
     Removed,
     AlreadyAbsent,
     RetainedInUseBy(Vec<RouteSummary>, Vec<TcpRouteSummary>),
+    /// Units of other projects' agents still installed on the host.
+    RetainedForAgents(Vec<String>),
 }
 
-/// Removes the jiji-proxy container itself only if no route remains for ANY project after this
-/// project's own routes are gone -- jiji-proxy is shared across every project on a host, so its
-/// container is never tied to a single project's ownership labels the way service containers are.
+/// Removes the jiji-proxy container and its certificates only if no route and no other project's
+/// agent remains on the host -- jiji-proxy is shared across every project, so its container is
+/// never tied to a single project's ownership labels the way service containers are.
 pub async fn teardown_proxy_container_if_unused(
     session: &SshSession,
     engine: ContainerEngine,
+    project: &str,
 ) -> anyhow::Result<ProxyContainerOutcome> {
     let remaining = list_routes(session, engine).await?;
     let remaining_tcp = list_tcp_routes(session, engine).await?;
@@ -148,39 +151,307 @@ pub async fn teardown_proxy_container_if_unused(
             remaining_tcp,
         ));
     }
-    if !container_ops::remove_if_present(session, engine, jiji_network::CONTAINER_NAME).await? {
-        return Ok(ProxyContainerOutcome::AlreadyAbsent);
-    }
-    // Nothing needs jiji-proxy anymore, so its exclusive resources (not shared with any service,
-    // and unlike kamal-proxy there's no separate config volume -- jiji-proxy has no state beyond
-    // what CERTS_DIR already holds) are orphaned too. Recreated from scratch by the next
-    // `server setup`, so there's no data-loss concern in removing them now.
-    remove_certs_dir(session).await?;
-    // Only Docker's `ensure_proxy` ever installs this (see `proxy_ingress`); harmlessly a no-op
-    // on Podman, where it was never created.
-    if engine == ContainerEngine::Docker {
-        proxy_ingress::remove_ingress_rule(session).await?;
-    }
-    Ok(ProxyContainerOutcome::Removed)
-}
-
-async fn remove_certs_dir(session: &SshSession) -> anyhow::Result<()> {
-    let command = format!("rm -rf {}", jiji_network::CERTS_DIR);
-    let result = session.execute(&command).await?;
+    // A stopped or just-recreated proxy lists no routes, so an empty list alone proves nothing.
+    let own_unit = jiji_agent::AgentPaths::default_for_project(project).unit_name;
+    let script = remove_unused_proxy_script(engine, &own_unit, &SharedPaths::default());
+    let result = session
+        .execute(&crate::proxy::under_host_lease(&script))
+        .await?;
     if !result.success {
         anyhow::bail!(
-            "Could not remove {} on {}: {}",
-            jiji_network::CERTS_DIR,
+            "Could not remove the shared jiji-proxy on {}: {}. Fix the host error and retry `jiji server teardown`.",
             session.host(),
             result.stderr.trim()
         );
     }
-    Ok(())
+    parse_removal(&result.stdout).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Could not tell whether the shared jiji-proxy was removed on {}. Retry `jiji server teardown`.",
+            session.host()
+        )
+    })
+}
+
+const RETAINED_MARKER: &str = "JIJI_PROXY_RETAINED_FOR=";
+const REMOVED_MARKER: &str = "JIJI_PROXY_REMOVED=1";
+const ABSENT_MARKER: &str = "JIJI_PROXY_REMOVED=0";
+
+fn parse_removal(output: &str) -> Option<ProxyContainerOutcome> {
+    let units: Vec<String> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(RETAINED_MARKER))
+        .map(str::to_string)
+        .collect();
+    if !units.is_empty() {
+        return Some(ProxyContainerOutcome::RetainedForAgents(units));
+    }
+    output.lines().find_map(|line| match line.trim() {
+        REMOVED_MARKER => Some(ProxyContainerOutcome::Removed),
+        ABSENT_MARKER => Some(ProxyContainerOutcome::AlreadyAbsent),
+        _ => None,
+    })
+}
+
+struct SharedPaths<'a> {
+    certs: &'a str,
+    ingress_rules: &'a str,
+}
+
+impl Default for SharedPaths<'_> {
+    fn default() -> Self {
+        Self {
+            certs: jiji_network::CERTS_DIR,
+            ingress_rules: jiji_network::INGRESS_RULES_DIR,
+        }
+    }
+}
+
+/// Checks for other projects' agents and removes everything they would share, as one script so the
+/// whole of it runs under one lease. Certificates and ingress go even when the container is already
+/// absent, which lets a retry finish an interrupted teardown.
+fn remove_unused_proxy_script(
+    engine: ContainerEngine,
+    own_unit: &str,
+    paths: &SharedPaths,
+) -> String {
+    // Only Docker hosts ever get the ingress table (see `proxy_ingress`).
+    let remove_ingress = match engine {
+        ContainerEngine::Docker => format!(
+            "\n{}",
+            proxy_ingress::remove_ingress_rule_script(paths.ingress_rules)
+        ),
+        ContainerEngine::Podman => String::new(),
+    };
+    format!(
+        "set -eu\n\
+         {list_units}\n\
+         others=$(printf '%s\\n' \"$agent_units\" | awk -v own={own_unit} 'NF && $1 != own')\n\
+         if [ -n \"$others\" ]; then\n\
+           printf '{RETAINED_MARKER}%s\\n' $others\n\
+           exit 0\n\
+         fi\n\
+         containers=$({engine} ps --all --format '{{{{.Names}}}}')\n\
+         removed={ABSENT_MARKER}\n\
+         if printf '%s\\n' \"$containers\" | grep -qx {container}; then\n\
+           {engine} container rm -f {container} >/dev/null\n\
+           removed={REMOVED_MARKER}\n\
+         fi\n\
+         rm -rf {certs}{remove_ingress}\n\
+         echo \"$removed\"",
+        list_units = co_resident::LIST_AGENT_UNITS,
+        container = jiji_network::CONTAINER_NAME,
+        certs = paths.certs,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const OWN_UNIT: &str = "jiji-agent-demo-1.service";
+    const OTHER_UNIT: &str = "jiji-agent-shop-2.service";
+
+    /// A host with fake `systemctl`, `docker` and `nft`, all backed by files in one directory.
+    struct FakeHost {
+        root: tempfile::TempDir,
+    }
+
+    impl FakeHost {
+        fn new(units: &[&str], containers: &[&str]) -> Self {
+            let host = Self {
+                root: tempfile::tempdir().unwrap(),
+            };
+            std::fs::create_dir_all(host.path("bin")).unwrap();
+            std::fs::create_dir_all(host.path("certs")).unwrap();
+            std::fs::create_dir_all(host.path("ingress")).unwrap();
+            std::fs::write(host.path("certs/shop.crt"), "cert").unwrap();
+            std::fs::write(host.path("ingress/rules.nft"), "rules").unwrap();
+            let lines = |values: &[&str], suffix: &str| -> String {
+                values.iter().map(|v| format!("{v}{suffix}\n")).collect()
+            };
+            std::fs::write(
+                host.path("units"),
+                format!(
+                    "ssh.service enabled enabled\n{}",
+                    lines(units, " enabled enabled")
+                ),
+            )
+            .unwrap();
+            std::fs::write(host.path("containers"), lines(containers, "")).unwrap();
+            let root = host.root.path().display().to_string();
+            host.fake(
+                "systemctl",
+                &format!("[ \"$1\" != list-unit-files ] || cat {root}/units"),
+            );
+            host.fake(
+                "docker",
+                &format!(
+                    "case \"$1\" in ps) cat {root}/containers ;; container) : > {root}/containers ;; esac"
+                ),
+            );
+            host.fake("nft", "exit 1");
+            host
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.path().join(name)
+        }
+
+        fn fake(&self, name: &str, body: &str) {
+            let path = self.path("bin").join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn command(&self) -> Command {
+            let certs = self.path("certs").display().to_string();
+            let ingress_rules = self.path("ingress").display().to_string();
+            let script = remove_unused_proxy_script(
+                ContainerEngine::Docker,
+                OWN_UNIT,
+                &SharedPaths {
+                    certs: &certs,
+                    ingress_rules: &ingress_rules,
+                },
+            );
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(crate::proxy::under_lease_at(
+                &self.path("ingress/agent.lock").display().to_string(),
+                &script,
+            ));
+            command.env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.path("bin").display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+            command
+        }
+
+        fn run(&self) -> Output {
+            self.command().output().unwrap()
+        }
+
+        fn shared_state_is_intact(&self) -> bool {
+            let exists = |path: &Path| path.exists();
+            exists(&self.path("certs/shop.crt"))
+                && exists(&self.path("ingress/rules.nft"))
+                && std::fs::read_to_string(self.path("containers")).unwrap() == "jiji-proxy\n"
+        }
+    }
+
+    fn outcome(output: &Output) -> Option<ProxyContainerOutcome> {
+        parse_removal(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    #[test]
+    fn a_failed_unit_listing_preserves_the_shared_resources() {
+        let host = FakeHost::new(&[], &["jiji-proxy"]);
+        host.fake("systemctl", "echo 'Failed to connect to bus' >&2; exit 1");
+
+        let output = host.run();
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to connect to bus"));
+        assert!(host.shared_state_is_intact());
+    }
+
+    #[test]
+    fn a_failed_container_listing_preserves_the_shared_resources() {
+        let host = FakeHost::new(&[OWN_UNIT], &["jiji-proxy"]);
+        host.fake("docker", "exit 1");
+
+        assert!(!host.run().status.success());
+        assert!(host.shared_state_is_intact());
+    }
+
+    #[test]
+    fn another_projects_unit_preserves_the_shared_resources() {
+        let host = FakeHost::new(&[OWN_UNIT, OTHER_UNIT], &["jiji-proxy"]);
+
+        let output = host.run();
+
+        assert!(matches!(
+            outcome(&output),
+            Some(ProxyContainerOutcome::RetainedForAgents(units)) if units == [OTHER_UNIT]
+        ));
+        assert!(host.shared_state_is_intact());
+    }
+
+    #[test]
+    fn the_last_project_removes_the_container_certs_and_ingress() {
+        let host = FakeHost::new(&[OWN_UNIT], &["jiji-proxy"]);
+
+        let output = host.run();
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(matches!(
+            outcome(&output),
+            Some(ProxyContainerOutcome::Removed)
+        ));
+        assert!(!host.path("certs").exists());
+        assert!(!host.path("ingress/rules.nft").exists());
+    }
+
+    #[test]
+    fn certs_and_ingress_are_removed_when_the_container_is_already_gone() {
+        let host = FakeHost::new(&[], &["jiji-proxy-old"]);
+
+        let output = host.run();
+
+        assert!(matches!(
+            outcome(&output),
+            Some(ProxyContainerOutcome::AlreadyAbsent)
+        ));
+        assert!(!host.path("certs").exists());
+        assert!(!host.path("ingress/rules.nft").exists());
+    }
+
+    /// Both locks live in the ingress directory; unlinking one while it is held would let a second
+    /// holder in.
+    #[test]
+    fn cleanup_leaves_the_lock_files_in_place() {
+        let host = FakeHost::new(&[], &["jiji-proxy"]);
+        std::fs::create_dir(host.path("ingress/lock")).unwrap();
+
+        assert!(host.run().status.success());
+
+        assert!(host.path("ingress/agent.lock").exists());
+        assert!(host.path("ingress/lock").exists());
+    }
+
+    #[test]
+    fn a_project_that_registers_while_removal_waits_for_the_lease_keeps_the_proxy() {
+        let host = FakeHost::new(&[OWN_UNIT], &["jiji-proxy"]);
+        let held = jiji_agent::host_lease::try_acquire(&host.path("ingress/agent.lock"))
+            .unwrap()
+            .expect("lease is free");
+        let removal = host
+            .command()
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(
+            host.path("units"),
+            format!("{OWN_UNIT} enabled enabled\n{OTHER_UNIT} enabled enabled\n"),
+        )
+        .unwrap();
+        drop(held);
+
+        let output = removal.wait_with_output().unwrap();
+
+        assert!(matches!(
+            outcome(&output),
+            Some(ProxyContainerOutcome::RetainedForAgents(_))
+        ));
+        assert!(host.shared_state_is_intact());
+    }
 
     fn config(yaml: &str) -> Config {
         serde_yaml::from_str(yaml).unwrap()

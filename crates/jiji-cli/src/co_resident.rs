@@ -60,11 +60,17 @@ fn version_below(found: Option<&str>, floor: &str) -> bool {
     }
 }
 
+/// Sets `agent_units` to every installed `jiji-agent-*` unit, and exits non-zero if systemd cannot
+/// be asked. The filter is ours because `systemctl` also fails when its own pattern matches nothing.
+pub(crate) const LIST_AGENT_UNITS: &str =
+    "installed_units=$(systemctl list-unit-files --no-legend --type=service) || exit 1; \
+     agent_units=$(printf '%s\\n' \"$installed_units\" \
+     | awk '$1 ~ /^jiji-agent-.*\\.service$/ {print $1}')";
+
 /// One `unit state version` line per installed `jiji-agent-*` unit; `-` for an unknown version.
 fn list_command() -> String {
     format!(
-        "for unit in $(systemctl list-unit-files --no-legend 'jiji-agent-*.service' 2>/dev/null \
-         | awk '{{print $1}}'); do \
+        "{LIST_AGENT_UNITS}; for unit in $agent_units; do \
          slug=${{unit#jiji-agent-}}; slug=${{slug%.service}}; \
          state=$(systemctl is-active \"$unit\" 2>/dev/null); \
          version=$({DEFAULT_ROOT}/\"$slug\"/bin/jiji-agent version 2>/dev/null); \

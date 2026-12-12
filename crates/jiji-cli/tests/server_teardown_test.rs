@@ -17,6 +17,10 @@ use russh::server::{self, Auth, ChannelOpenHandle, Server as _, Session, Verifie
 use russh::{Channel, ChannelId};
 use tokio::net::TcpListener;
 
+const CONTAINS_PREFIX: &str = "contains:";
+/// Part of the script that checks for other agents and removes the shared proxy.
+const PROXY_REMOVAL: &str = "JIJI_PROXY_REMOVED=1";
+
 #[derive(Clone, Default)]
 struct CannedResponse {
     success: bool,
@@ -114,8 +118,21 @@ impl server::Handler for TestServer {
         let response = self
             .responses
             .get(&command)
+            .or_else(|| {
+                self.responses.iter().find_map(|(key, response)| {
+                    key.strip_prefix(CONTAINS_PREFIX)
+                        .filter(|needle| command.contains(needle))
+                        .map(|_| response)
+                })
+            })
             .cloned()
-            .unwrap_or_else(|| success(""));
+            .unwrap_or_else(|| {
+                if command.contains(PROXY_REMOVAL) {
+                    success("JIJI_PROXY_REMOVED=1\n")
+                } else {
+                    success("")
+                }
+            });
 
         if !response.stdout.is_empty() {
             session.data(channel, response.stdout)?;
@@ -682,7 +699,9 @@ async fn a_stopped_jiji_proxy_is_treated_as_having_no_routes_instead_of_failing_
         "a stopped jiji-proxy must never be exec'ed into: {received:?}"
     );
     assert!(
-        received.contains(&remove_container_command("podman", "jiji-proxy")),
+        received
+            .iter()
+            .any(|command| command.contains("podman container rm -f jiji-proxy")),
         "the stopped jiji-proxy container should still be removed via force-remove: {received:?}"
     );
 }
@@ -803,4 +822,47 @@ async fn teardown_removes_live_routes_without_the_proxy_host_variable() {
         .filter_map(|command| command.split("route remove --host=").nth(1))
         .collect();
     assert_eq!(removed, ["web.example.com"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_retained_for_another_projects_agent_names_that_agent() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let responses = HashMap::from([(
+        format!("{CONTAINS_PREFIX}{PROXY_REMOVAL}"),
+        success("JIJI_PROXY_RETAINED_FOR=jiji-agent-shop-1234.service\n"),
+    )]);
+    let (_harness, addr) = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let config_path = write_config_str(dir.path(), &config_yaml(addr, &key_path, "docker"));
+
+    let output = run_jiji_teardown(&config_path, &["-y"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "stdout: {stdout}");
+    assert!(
+        stdout.contains("shared with other projects on this host: jiji-agent-shop-1234.service."),
+        "stdout: {stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_shared_proxy_check_fails_the_teardown() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let responses = HashMap::from([(
+        format!("{CONTAINS_PREFIX}{PROXY_REMOVAL}"),
+        CannedResponse {
+            success: false,
+            stdout: String::new(),
+            stderr: "Failed to connect to bus".to_string(),
+        },
+    )]);
+    let (_harness, addr) = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let config_path = write_config_str(dir.path(), &config_yaml(addr, &key_path, "docker"));
+
+    let output = run_jiji_teardown(&config_path, &["-y"]);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{all}");
+    assert!(all.contains("Failed to connect to bus"), "{all}");
 }

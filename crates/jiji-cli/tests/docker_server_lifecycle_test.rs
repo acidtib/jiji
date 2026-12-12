@@ -84,3 +84,74 @@ fn server_setup_starts_real_agent_and_teardown_removes_it() {
         "expected {iface} to be gone from vm1 after server teardown"
     );
 }
+
+/// With project B's agent down and the proxy stopped, the proxy lists no routes, but B still
+/// depends on it and on the certificates it holds.
+#[test]
+fn teardown_keeps_the_stopped_shared_proxy_and_certs_while_another_project_remains() {
+    if docker_support::skip_unless_enabled() {
+        return;
+    }
+
+    docker_support::wait_for_vm1_ready(Duration::from_secs(60));
+
+    let dir_a = tempfile::tempdir().expect("create tempdir");
+    let dir_b = tempfile::tempdir().expect("create tempdir");
+    let config_a = docker_support::write_config(dir_a.path(), "jijidockershareda");
+    let config_b = docker_support::write_config(dir_b.path(), "jijidockersharedb");
+    let run = |config: &std::path::Path, args: &[&str]| {
+        let output = docker_support::run_jiji(config, args);
+        assert!(
+            output.status.success(),
+            "jiji {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    run(&config_a, &["server", "setup", "-y"]);
+    run(&config_b, &["server", "setup", "-y"]);
+
+    let unit_b = format!(
+        "jiji-agent-{}.service",
+        jiji_network::systemd_unit_slug("jijidockersharedb")
+    );
+    let certificate = "/etc/jiji/certs/b.jiji.test.crt";
+    for command in [
+        vec!["systemctl", "stop", &unit_b],
+        vec!["touch", certificate],
+    ] {
+        assert!(docker_support::exec_vm1_ok(&command), "{command:?}");
+    }
+    // A's agent restarts a stopped proxy, so it goes down too.
+    let unit_a = format!(
+        "jiji-agent-{}.service",
+        jiji_network::systemd_unit_slug("jijidockershareda")
+    );
+    assert!(docker_support::exec_vm1_ok(&["systemctl", "stop", &unit_a]));
+    assert!(docker_support::exec_vm1_ok(&[
+        "podman",
+        "stop",
+        "jiji-proxy"
+    ]));
+
+    let torn_down = run(&config_a, &["server", "teardown", "-y"]);
+    assert!(torn_down.contains(&unit_b), "{torn_down}");
+    assert!(
+        docker_support::exec_vm1_ok(&["test", "-e", certificate]),
+        "project A's teardown deleted project B's certificate"
+    );
+
+    // B's agent stays stopped, so nothing brings the container back before B's own teardown.
+    assert!(docker_support::exec_vm1_ok(&[
+        "podman",
+        "rm",
+        "-f",
+        "jiji-proxy"
+    ]));
+    run(&config_b, &["server", "teardown", "-y"]);
+    assert!(
+        !docker_support::exec_vm1_ok(&["test", "-e", certificate]),
+        "the last project's teardown should remove the certificates even without a container"
+    );
+}

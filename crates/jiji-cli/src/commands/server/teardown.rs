@@ -531,7 +531,7 @@ async fn execute_host_teardown(
         ));
     }
 
-    match proxy_teardown::teardown_proxy_container_if_unused(session, engine).await {
+    match proxy_teardown::teardown_proxy_container_if_unused(session, engine, project).await {
         Ok(proxy_teardown::ProxyContainerOutcome::Removed) => {
             steps.push((
                 "jiji-proxy container".to_string(),
@@ -558,6 +558,17 @@ async fn execute_host_teardown(
                 "jiji-proxy container".to_string(),
                 TeardownStepResult::Retained {
                     reason: format!("still serving route(s): {}", rendered.join(", ")),
+                },
+            ));
+        }
+        Ok(proxy_teardown::ProxyContainerOutcome::RetainedForAgents(units)) => {
+            steps.push((
+                "jiji-proxy container".to_string(),
+                TeardownStepResult::Retained {
+                    reason: format!(
+                        "shared with other projects on this host: {}. If one no longer uses it, run `jiji server teardown` from that project",
+                        units.join(", ")
+                    ),
                 },
             ));
         }

@@ -27,7 +27,7 @@
 //! one reconcile tick -- no separate persistence unit is installed for new hosts. `ensure_ingress_rule`
 //! here remains for `jiji server setup`/`jiji proxy restart`'s own synchronous, on-demand apply
 //! (the same "one-time synchronous priming plus continuous background reconciliation" pattern used
-//! for the bridge/WireGuard bring-up, see `commands/network/setup.rs`); `remove_ingress_rule`'s
+//! for the bridge/WireGuard bring-up, see `commands/network/setup.rs`); `remove_ingress_rule_script`'s
 //! unit cleanup is migration-only, for hosts provisioned before Phase 9.
 
 use std::net::Ipv4Addr;
@@ -38,7 +38,6 @@ use jiji_ssh::SshSession;
 
 const RULES_DIR: &str = jiji_network::INGRESS_RULES_DIR;
 const RULES_PATH: &str = "/etc/jiji/proxy-ingress/rules.nft";
-const RESTORE_SCRIPT_PATH: &str = "/etc/jiji/proxy-ingress/restore.sh";
 const UNIT_PATH: &str = "/etc/systemd/system/jiji-proxy-ingress-restore.service";
 const UNIT_NAME: &str = "jiji-proxy-ingress-restore.service";
 
@@ -89,18 +88,14 @@ pub async fn ensure_ingress_rule(
 /// Used only when jiji-proxy's own container is removed (no project has routes left) --
 /// tolerates the rule already being absent. The unit/script cleanup is migration-only: new hosts
 /// never install them (Phase 9), but a host provisioned before Phase 9 may still have them.
-pub async fn remove_ingress_rule(session: &SshSession) -> anyhow::Result<()> {
-    let command = format!(
-        "systemctl disable --now {UNIT_NAME} >/dev/null 2>&1 || true; \
-         rm -f {UNIT_PATH} {RESTORE_SCRIPT_PATH}; systemctl daemon-reload; \
-         nft delete table ip {INGRESS_TABLE} 2>/dev/null || true; rm -rf {RULES_DIR}"
-    );
-    run_required(
-        session,
-        &command,
-        "remove the jiji-proxy public ingress rule",
+/// Leaves `rules_dir` itself, which also holds the host-wide locks.
+pub fn remove_ingress_rule_script(rules_dir: &str) -> String {
+    format!(
+        "systemctl disable --now {UNIT_NAME} >/dev/null 2>&1 || true\n\
+         rm -f {UNIT_PATH} {rules_dir}/restore.sh {rules_dir}/*.nft\n\
+         systemctl daemon-reload\n\
+         if nft list table ip {INGRESS_TABLE} >/dev/null 2>&1; then nft delete table ip {INGRESS_TABLE}; fi"
     )
-    .await
 }
 
 /// Removes this project's TCP-route tables from the host and, when jiji-proxy is still running
