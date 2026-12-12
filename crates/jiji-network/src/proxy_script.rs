@@ -40,6 +40,9 @@ pub enum ProxyState {
     /// Running a newer jiji-proxy than this build pairs with. Another project on the host
     /// upgraded it; replacing it would downgrade every project sharing it.
     Newer,
+    /// Newer than this build, but not running. It needs starting, never replacing with this build's
+    /// own image.
+    NewerStopped,
     Replace,
 }
 
@@ -55,10 +58,8 @@ pub fn classify_proxy(inspect: Option<&str>, fingerprint: &str) -> ProxyState {
     else {
         return ProxyState::Replace;
     };
-    if status != "running" {
-        return ProxyState::Replace;
-    }
-    if label == fingerprint && running_image == image() {
+    let running = status == "running";
+    if running && label == fingerprint && running_image == image() {
         return ProxyState::Current;
     }
     let running_version = running_image
@@ -66,7 +67,8 @@ pub fn classify_proxy(inspect: Option<&str>, fingerprint: &str) -> ProxyState {
         .and_then(|tag| tag.strip_prefix(":v"))
         .and_then(parse_release_version);
     match (running_version, parse_release_version(PROXY_VERSION)) {
-        (Some(running), Some(own)) if running > own => ProxyState::Newer,
+        (Some(found), Some(own)) if found > own && running => ProxyState::Newer,
+        (Some(found), Some(own)) if found > own => ProxyState::NewerStopped,
         _ => ProxyState::Replace,
     }
 }
@@ -134,6 +136,7 @@ pub fn render_run_command(
     engine: BridgeEngineKind,
     network: Option<&ProxyRunNetwork<'_>>,
     fingerprint: &str,
+    image: &str,
 ) -> String {
     // `--network none` is a Docker/Podman-exclusive private mode: a container created with it can
     // never have a real network `connect`ed afterward (confirmed live, kamal-proxy era). So the
@@ -157,8 +160,7 @@ pub fn render_run_command(
          --volume {CERTS_DIR}:{CERTS_DIR} \
          --volume {CONFIG_DIR}:{CONFIG_DIR}:ro \
          --publish 80:{INTERNAL_HTTP_PORT} --publish 443:{INTERNAL_HTTPS_PORT} \
-         {}",
-        image()
+         {image}"
     )
 }
 
@@ -454,12 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn classify_proxy_never_replaces_a_newer_stopped_proxy() {
+        let newer = format!("{IMAGE_REPOSITORY}:v{}", bump_major(PROXY_VERSION));
+        for status in ["exited", "created", "dead"] {
+            assert_eq!(
+                classify_proxy(Some(&format!("{status} v1-docker {newer}")), "v1-docker"),
+                ProxyState::NewerStopped,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
     fn classify_proxy_replaces_an_older_stopped_foreign_or_missing_proxy() {
         let older = format!("{IMAGE_REPOSITORY}:v0.0.1");
-        let newer = format!("{IMAGE_REPOSITORY}:v{}", bump_major(PROXY_VERSION));
         for inspect in [
             Some(format!("running v1-docker {older}")),
-            Some(format!("exited v1-docker {newer}")),
+            Some(format!("exited v1-docker {older}")),
+            Some(format!("exited v1-docker {}", image())),
             Some(format!(
                 "running v1-docker example.com/other:v{}",
                 bump_major(PROXY_VERSION)
@@ -479,7 +493,7 @@ mod tests {
 
     #[test]
     fn docker_run_omits_network_when_none_given_and_needs_no_exec_privileges() {
-        let command = render_run_command(BridgeEngineKind::Docker, None, "v1-docker");
+        let command = render_run_command(BridgeEngineKind::Docker, None, "v1-docker", &image());
         assert!(command.contains(&image()));
         assert!(command.contains("--network none --detach"));
         assert!(!command.contains("--ip"));
@@ -496,7 +510,8 @@ mod tests {
             bridge_name: "jiji-demo-9f8e7d6c",
             proxy_address: "10.0.2.9".parse().unwrap(),
         };
-        let command = render_run_command(BridgeEngineKind::Docker, Some(&net), "v1-docker");
+        let command =
+            render_run_command(BridgeEngineKind::Docker, Some(&net), "v1-docker", &image());
         assert!(command.contains("--network jiji-demo-9f8e7d6c --ip 10.0.2.9 --detach"));
         assert!(!command.contains("--network none"));
     }
@@ -506,7 +521,7 @@ mod tests {
         // Unlike kamal-proxy, which needed the host's whole Podman toolchain bind-mounted in for
         // its own `--health-check-cmd` exec, jiji-proxy is engine-agnostic at the container level:
         // it never touches the container runtime at all.
-        let command = render_run_command(BridgeEngineKind::Podman, None, "v1-podman");
+        let command = render_run_command(BridgeEngineKind::Podman, None, "v1-podman", &image());
         assert!(!command.contains("--privileged"));
         assert!(!command.contains("/var/lib/containers"));
         assert!(!command.contains("/usr/local/bin/crun"));
@@ -514,7 +529,7 @@ mod tests {
 
     #[test]
     fn run_command_mounts_certs_read_write_and_config_read_only() {
-        let command = render_run_command(BridgeEngineKind::Docker, None, "v1-docker");
+        let command = render_run_command(BridgeEngineKind::Docker, None, "v1-docker", &image());
         assert!(command.contains("--volume /etc/jiji/certs:/etc/jiji/certs "));
         assert!(command.contains("--volume /etc/jiji/proxy:/etc/jiji/proxy:ro"));
     }

@@ -277,13 +277,38 @@ every deploy that reconciles routes rewrite it, and the agent re-reads it on
 each tick. Before a routes file exists, the agent falls back to the lists in
 `mesh.json`, which it reads only at startup.
 
+### Host agent
+
+`jiji-agent run-host` is the single owner of the shared proxy on a host. No
+jiji command installs it yet; until one does, project agents manage the proxy
+as described below.
+
+- Once `jiji-host-agent.service` is installed, project agents leave the proxy
+  container, its ingress rules, and its routes alone, even while the host
+  agent is down. systemd restarts it, and the proxy keeps serving meanwhile.
+- It reads each project's existing `mesh.json` and `proxy-routes.json` and
+  writes nothing under `/etc/jiji/agent`. Both formats are therefore a
+  contract between agent releases: add fields with a default, never rename or
+  remove one.
+- A project it cannot read, or whose bridge does not exist yet, is reported
+  without blocking the others.
+- A new proxy container starts on the first project bridge that accepts it, so
+  one broken bridge does not keep the proxy down for the rest.
+- A project agent that rebuilds its bridge restarts only its own containers.
+  The owner of the proxy notices that the proxy has no port on the new bridge
+  and reconnects it, at most once a minute per network.
+- It repairs missing routes and never removes a live one. An older CLI can
+  apply a route without recording it in `proxy-routes.json`.
+- `jiji-agent host-status` prints the result of its last pass.
+
 ### Proxy version on a shared host
 
 Each agent reconciles jiji-proxy to the image its own build pairs with, with
 two limits:
 
 - It never replaces a newer proxy (`ProxyState::Newer`, jiji-agent v0.7.4 and
-  later), so among current agents the newest image wins and stays.
+  later), so among current agents the newest image wins and stays. A stopped
+  newer proxy is started, or rebuilt from its own image if it cannot start.
 - Agents older than v0.7.4 replace any proxy that differs from theirs. Next to
   a newer agent, that flips the container between two images on every tick.
   A newer agent that has replaced a running proxy 3 times within 10 minutes

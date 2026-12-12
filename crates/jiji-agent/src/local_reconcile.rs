@@ -123,6 +123,9 @@ pub async fn reconcile_once(
     routes_path: &Path,
 ) -> Vec<RepairOutcome> {
     let mut outcomes = Vec::new();
+    // The host agent owns the shared proxy wherever it is installed. The three proxy components
+    // still report success, which clears a failure recorded before the handover.
+    let host_agent_installed = crate::host_agent::is_installed();
     let routes = match load_route_specs(routes_path, config) {
         Ok(routes) => routes,
         Err(error) => {
@@ -153,12 +156,16 @@ pub async fn reconcile_once(
     if bridge_rebuilt {
         outcomes.push(RepairOutcome {
             component: "bridge_runtime_attachments",
-            result: repair_runtime_attachments(engine, config).await,
+            result: restart_managed_containers(engine, config).await,
         });
     }
     outcomes.push(RepairOutcome {
         component: "proxy_attachment",
-        result: crate::proxy_bringup::reconcile(engine, config, &routes.tcp_routes).await,
+        result: if host_agent_installed {
+            Ok(())
+        } else {
+            crate::proxy_bringup::reconcile(engine, config, &routes.tcp_routes).await
+        },
     });
     // Shared by containers/deployment_recovery/draining_cleanup below, avoiding three separate
     // `engine ps -a` spawns per tick.
@@ -207,11 +214,19 @@ pub async fn reconcile_once(
     });
     outcomes.push(RepairOutcome {
         component: "proxy_routes",
-        result: reconcile_proxy_routes(engine, config, &routes.proxy_routes).await,
+        result: if host_agent_installed {
+            Ok(())
+        } else {
+            reconcile_proxy_routes(engine, config, &routes.proxy_routes).await
+        },
     });
     outcomes.push(RepairOutcome {
         component: "tcp_proxy_routes",
-        result: reconcile_tcp_routes(engine, config, &routes.tcp_routes).await,
+        result: if host_agent_installed {
+            Ok(())
+        } else {
+            reconcile_tcp_routes(engine, config, &routes.tcp_routes).await
+        },
     });
     outcomes
 }
@@ -238,7 +253,7 @@ pub fn load_route_specs(path: &Path, config: &MeshConfig) -> Result<RouteSpecs, 
 /// Repairs routes that are absent from jiji-proxy. The setup-time config is a fallback, not the
 /// authority for an existing route: deploy can change its backend port or policy after setup.
 /// Reapplying the stale fallback on every tick would overwrite that newer deploy-time route.
-async fn reconcile_proxy_routes(
+pub async fn reconcile_proxy_routes(
     engine: Engine,
     config: &MeshConfig,
     routes: &[crate::runtime::ProxyRouteSpec],
@@ -292,7 +307,7 @@ async fn deploy_proxy_route(
 
 /// Mirrors `reconcile_proxy_routes` for raw TCP routes. An existing route can contain newer
 /// deploy-time config, so the setup-time fallback repairs only an absent route.
-async fn reconcile_tcp_routes(
+pub async fn reconcile_tcp_routes(
     engine: Engine,
     config: &MeshConfig,
     routes: &[crate::runtime::TcpRouteSpec],
@@ -778,34 +793,10 @@ async fn ensure_bridge_and_dns(engine: Engine, config: &MeshConfig) -> Result<bo
     }
 }
 
-async fn repair_runtime_attachments(engine: Engine, config: &MeshConfig) -> Result<(), String> {
-    // A deleted kernel bridge leaves Podman/Docker's persisted network metadata intact. Merely
-    // recreating the bridge therefore makes `inspect` report healthy attachments whose veth
-    // devices no longer exist. Recreate this project's shared-proxy attachment and restart only
-    // this project's managed containers so the engine materializes fresh veth pairs.
-    let _ = Command::new(engine.as_str())
-        .args([
-            "network",
-            "disconnect",
-            "--force",
-            &config.local_runtime.bridge_network,
-            jiji_network::CONTAINER_NAME,
-        ])
-        .output()
-        .await;
-    command_required(
-        engine.as_str(),
-        &[
-            "network",
-            "connect",
-            "--ip",
-            &config.local_runtime.proxy_address.to_string(),
-            &config.local_runtime.bridge_network,
-            jiji_network::CONTAINER_NAME,
-        ],
-    )
-    .await?;
-
+/// Rebuilding a deleted bridge leaves the engine's network metadata intact, so containers still
+/// look attached although their interfaces are gone. Restarting them makes the engine create new
+/// ones. The proxy's own attachment is repaired by whichever agent owns the proxy.
+async fn restart_managed_containers(engine: Engine, config: &MeshConfig) -> Result<(), String> {
     let observations = match discovery::discover(engine, &config.project_id).await {
         DiscoveryOutcome::Observed(observations) => observations,
         DiscoveryOutcome::EngineUnavailable(error) | DiscoveryOutcome::EngineError(error) => {
