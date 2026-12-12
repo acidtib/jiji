@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -618,6 +618,27 @@ pub struct RouteSummary {
     pub host: String,
     #[serde(default)]
     pub path_prefix: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    dns_server: Option<SocketAddr>,
+}
+
+impl RouteSummary {
+    /// The name alone is ambiguous: project `a` service `b-c` and project `a-b` service `c`
+    /// share one. `dns_address` is the project's own resolver on this host.
+    pub fn belongs_to_project(&self, project: &str, dns_address: IpAddr) -> bool {
+        self.name.starts_with(&format!("{project}-")) && self.uses_resolver(dns_address)
+    }
+
+    pub fn belongs_to_service(&self, project: &str, service: &str, dns_address: IpAddr) -> bool {
+        self.name == format!("{project}-{service}.jiji") && self.uses_resolver(dns_address)
+    }
+
+    fn uses_resolver(&self, dns_address: IpAddr) -> bool {
+        self.dns_server
+            .is_some_and(|server| server.ip() == dns_address)
+    }
 }
 
 /// Mirrors `jiji_proxy::admin::AdminResponse::Status`'s JSON shape (see the
@@ -1066,6 +1087,22 @@ pub async fn reconcile_catalog_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_routes_are_owned_by_backend_name_and_resolver() {
+        let route: RouteSummary = serde_json::from_str(
+            r#"{"host":"old.example.com","path_prefix":null,"dns_server":"100.64.0.1:53","name":"demo-foo-web.jiji","port":3000,"tls":false,"health_check":false}"#,
+        )
+        .expect("parse route");
+        let ours: IpAddr = "100.64.0.1".parse().expect("address");
+        let other: IpAddr = "100.65.0.1".parse().expect("address");
+
+        assert!(route.belongs_to_project("demo", ours));
+        assert!(route.belongs_to_service("demo", "foo-web", ours));
+        assert!(!route.belongs_to_service("demo", "web", ours));
+        assert!(!route.belongs_to_project("demo-foo", other));
+        assert!(!route.belongs_to_project("shop", ours));
+    }
 
     #[test]
     fn route_specs_for_a_server_cover_only_its_own_proxied_services() {

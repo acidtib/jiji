@@ -157,8 +157,14 @@ pub async fn run(
     Ui::section("Discovering:");
     let mut plans: BTreeMap<String, ServerTeardownPlan> = BTreeMap::new();
     for (name, session) in &sessions {
-        match teardown_plan::discover(session, engine, &config, &project, name, remove_volumes)
-            .await
+        match teardown_plan::discover(
+            session,
+            engine,
+            &config,
+            &network_plan.servers[name],
+            remove_volumes,
+        )
+        .await
         {
             Ok(plan) => {
                 for notice in teardown_plan::render_other_project_notices(

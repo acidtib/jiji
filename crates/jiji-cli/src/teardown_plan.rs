@@ -9,8 +9,7 @@ use crate::{
 pub struct ServerTeardownPlan {
     pub server_name: String,
     pub containers: Vec<container_ops::ContainerSummary>,
-    /// `(host, path_prefix)` proxy route candidates that are actually present on this host's
-    /// jiji-proxy.
+    /// `(host, path_prefix)` of this project's routes present on this host's jiji-proxy.
     pub proxy_routes: Vec<(String, Option<String>)>,
     /// Raw TCP proxy route (`listen_port`) candidates actually present on this host's jiji-proxy.
     pub tcp_proxy_routes: Vec<u16>,
@@ -30,21 +29,24 @@ pub async fn discover(
     session: &SshSession,
     engine: ContainerEngine,
     config: &Config,
-    project: &str,
-    server_name: &str,
+    server_plan: &jiji_network::ServerPlan,
     include_volumes: bool,
 ) -> anyhow::Result<ServerTeardownPlan> {
+    let project = config.project.as_str();
     let containers = container_ops::list_managed_containers(session, engine, project).await?;
 
     let route_candidates = proxy_teardown::compute_route_candidates(config);
     let existing_routes = proxy_teardown::list_routes(session, engine).await?;
-    let proxy_routes: Vec<(String, Option<String>)> = route_candidates
+    let dns_address = server_plan.dns_address.into();
+    let proxy_routes: Vec<(String, Option<String>)> = existing_routes
         .into_iter()
-        .filter(|(host, path_prefix)| {
-            existing_routes
-                .iter()
-                .any(|route| &route.host == host && &route.path_prefix == path_prefix)
+        .filter(|route| {
+            route.belongs_to_project(project, dns_address)
+                || route_candidates.iter().any(|(host, path_prefix)| {
+                    &route.host == host && &route.path_prefix == path_prefix
+                })
         })
+        .map(|route| (route.host, route.path_prefix))
         .collect();
 
     let tcp_route_candidates = proxy_teardown::compute_tcp_route_candidates(config);
@@ -77,7 +79,7 @@ pub async fn discover(
     let project_directory_exists = project_directory_exists(session, project).await?;
 
     Ok(ServerTeardownPlan {
-        server_name: server_name.to_string(),
+        server_name: server_plan.name.clone(),
         containers,
         proxy_routes,
         tcp_proxy_routes,

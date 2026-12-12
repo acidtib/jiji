@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -148,6 +148,17 @@ pub fn references_ssh_key_secret(config: &Config) -> bool {
             .ssh
             .as_ref()
             .is_some_and(|ssh| ssh.keys.iter().flatten().any(is_reference))
+}
+
+/// True when a proxy host of one of `services` is an ALL_CAPS reference.
+pub fn references_proxy_host_secret(config: &Config, services: &BTreeSet<String>) -> bool {
+    config
+        .services
+        .iter()
+        .filter(|(name, _)| services.contains(*name))
+        .filter_map(|(_, service)| service.proxy.as_ref())
+        .flat_map(|proxy| proxy.all_hosts())
+        .any(|host| env_resolution::is_bare_all_caps_name(host))
 }
 
 /// True when resolving `environment` (after TLS refs are added) looks up any name.

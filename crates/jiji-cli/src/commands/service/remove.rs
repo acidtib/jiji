@@ -38,7 +38,8 @@ pub async fn run(
     let start = std::env::current_dir()?;
     let config_path = config_file.map(std::path::Path::new);
     let (config, path) =
-        crate::config_loading::load_config_for_ssh(environment, config_path, &start).await?;
+        crate::config_loading::load_config_for_routes(environment, config_path, &start, services)
+            .await?;
     Ui::say(&format!("Configuration loaded from: {}", path.display()), 1);
 
     let validation = validate_config(&config);
@@ -382,6 +383,17 @@ pub async fn run(
                                     };
                                     steps.push((format!("proxy route '{label}'"), result));
                                 }
+                                // Routes applied under a host this config no longer names.
+                                steps.extend(
+                                    remove_renamed_routes(
+                                        &session,
+                                        engine,
+                                        &project,
+                                        &endpoint.service,
+                                        dns_server.ip(),
+                                    )
+                                    .await,
+                                );
                             }
                             Err(error) => {
                                 steps.push((
@@ -671,6 +683,43 @@ async fn retire_deployment(
             error: error.to_string(),
         },
     }
+}
+
+async fn remove_renamed_routes(
+    session: &SshSession,
+    engine: ContainerEngine,
+    project: &str,
+    service: &str,
+    dns_address: std::net::IpAddr,
+) -> Vec<(String, RemoveStepResult)> {
+    let routes = match crate::proxy_teardown::list_routes(session, engine).await {
+        Ok(routes) => routes,
+        Err(error) => {
+            return vec![(
+                "proxy routes".to_string(),
+                RemoveStepResult::Failed {
+                    error: error.to_string(),
+                },
+            )]
+        }
+    };
+    let mut steps = Vec::new();
+    for route in routes
+        .iter()
+        .filter(|route| route.belongs_to_service(project, service, dns_address))
+    {
+        let path_prefix = route.path_prefix.as_deref();
+        let result =
+            match proxy_routes::remove_route(session, engine, &route.host, path_prefix).await {
+                Ok(()) => RemoveStepResult::Removed,
+                Err(error) => RemoveStepResult::Failed {
+                    error: error.to_string(),
+                },
+            };
+        let label = format!("{}{}", route.host, path_prefix.unwrap_or_default());
+        steps.push((format!("proxy route '{label}'"), result));
+    }
+    steps
 }
 
 async fn remove_container(

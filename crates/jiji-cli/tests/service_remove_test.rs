@@ -433,3 +433,46 @@ async fn remove_takes_no_replica_lock_when_nothing_is_owned() {
         "removing something already absent must not acquire a replica lock: {received:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_also_removes_a_route_applied_under_a_previous_domain() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let placeholder: SocketAddr = "127.0.0.1:22".parse().expect("address");
+    let config: jiji_config::Config =
+        serde_yaml::from_str(&config_yaml(placeholder, &key_path)).expect("parse config");
+    let plan = jiji_network::NetworkPlanner::new()
+        .plan(&config)
+        .expect("plan");
+    let dns = plan.servers["app"].dns_address;
+    let responses = HashMap::from([
+        (inspect_status_command("jiji-proxy"), success("running\n")),
+        (
+            "docker exec jiji-proxy jiji-proxy route list".to_string(),
+            success(&format!(
+                r#"[{{"host":"old.example.com","path_prefix":null,"dns_server":"{dns}:53","name":"demo-web.jiji"}},
+                    {{"host":"api.example.com","path_prefix":null,"dns_server":"{dns}:53","name":"demo-api.jiji"}},
+                    {{"host":"shop.example.com","path_prefix":null,"dns_server":"192.0.2.1:53","name":"demo-web.jiji"}}]"#
+            )),
+        ),
+    ]);
+    let harness = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let yaml = config_yaml(harness.addr, &key_path).replace("[example.com]", "[DOMAIN_WEB]");
+    let config_dir = dir.path().join(".jiji");
+    std::fs::create_dir(&config_dir).expect("create config dir");
+    let config_path = write_config(&config_dir, &yaml);
+    std::fs::write(dir.path().join(".env"), "DOMAIN_WEB=new.example.com\n").expect("write .env");
+
+    let output = run_jiji_service_remove(&config_path, &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let received = harness.received.lock().unwrap().clone();
+    let removed: Vec<&str> = received
+        .iter()
+        .filter_map(|command| command.split("route remove --host=").nth(1))
+        .collect();
+    assert_eq!(removed, ["new.example.com", "old.example.com"]);
+}

@@ -149,7 +149,7 @@ struct SecretRef {
     name: String,
     source: String,
     /// Whether this config field is actually resolved from `.env`/host-env by any runtime code
-    /// path today (`environment.secrets`, build arguments, `builder.registry.password`, proxy SSL certificates),
+    /// path today (`environment.secrets`, build arguments, `builder.registry.password`, proxy hosts and SSL certificates),
     /// versus reported here only for visibility because it looks like a secret reference but is
     /// currently used literally (SSH key passphrases and command interpolation).
     runtime_resolved: bool,
@@ -279,6 +279,14 @@ fn collect_secret_refs(config: &Config, service_filter: &[String]) -> Vec<Secret
         }
 
         if let Some(proxy) = &service.proxy {
+            for host in proxy.all_hosts() {
+                push_if_env_ref(
+                    &mut refs,
+                    Some(host.as_str()),
+                    &format!("{prefix}.proxy.hosts"),
+                    true,
+                );
+            }
             let source = format!("{prefix}.proxy.ssl");
             push_ssl_ref(&mut refs, proxy.ssl.as_ref(), &source);
             for target in proxy.targets.iter().flatten() {
@@ -624,6 +632,38 @@ services:
         assert_eq!(refs[0].name, "DB_PASSWORD_SECRET");
         assert_eq!(refs[0].source, "services.web.build.args.DB_PASSWORD");
         assert!(refs[0].runtime_resolved);
+    }
+
+    #[test]
+    fn proxy_host_refs_are_scanned_in_both_forms() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+project: demo
+builder: { engine: docker }
+servers: {}
+services:
+  api:
+    proxy: { port: 3000, hosts: [DOMAIN_API, www.example.com] }
+  files:
+    proxy:
+      targets:
+        - { port: 3900, hosts: [DOMAIN_FILES] }
+"#,
+        )
+        .expect("parse config");
+        let refs = collect_secret_refs(&config, &[]);
+        let found: Vec<_> = refs
+            .iter()
+            .map(|reference| (reference.name.as_str(), reference.source.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("DOMAIN_API", "services.api.proxy.hosts"),
+                ("DOMAIN_FILES", "services.files.proxy.hosts"),
+            ]
+        );
+        assert!(refs.iter().all(|reference| reference.runtime_resolved));
     }
 
     #[test]

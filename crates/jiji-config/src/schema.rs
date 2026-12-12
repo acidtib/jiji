@@ -371,6 +371,27 @@ pub struct ProxyConfig {
     pub listen_port: Option<u16>,
 }
 
+impl ProxyConfig {
+    /// Hosts from both the single-target form and every `targets` entry.
+    pub fn all_hosts(&self) -> impl Iterator<Item = &String> {
+        let target_hosts = self
+            .targets
+            .iter()
+            .flatten()
+            .flat_map(|target| &target.hosts);
+        self.hosts.iter().chain(target_hosts).flatten()
+    }
+
+    pub fn all_hosts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let target_hosts = self
+            .targets
+            .iter_mut()
+            .flatten()
+            .flat_map(|target| &mut target.hosts);
+        self.hosts.iter_mut().chain(target_hosts).flatten()
+    }
+}
+
 /// Mirrors Docker/Podman's `--restart` values exactly (`Display`/serde both render the same
 /// kebab-case strings `container_runtime.rs` passes straight through as the flag value).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]

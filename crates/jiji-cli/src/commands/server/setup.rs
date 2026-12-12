@@ -74,7 +74,8 @@ pub async fn run(
     let start = std::env::current_dir()?;
     let config_path = config_file.map(std::path::Path::new);
     let (config, path) =
-        crate::config_loading::load_config_for_ssh(environment, config_path, &start).await?;
+        crate::config_loading::load_config_for_routes(environment, config_path, &start, None)
+            .await?;
     Ui::say(&format!("Configuration loaded from: {}", path.display()), 1);
 
     let validation = validate_config(&config);
