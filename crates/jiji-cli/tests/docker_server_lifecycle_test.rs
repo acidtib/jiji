@@ -142,14 +142,16 @@ fn teardown_keeps_the_stopped_shared_proxy_and_certs_while_another_project_remai
         "project A's teardown deleted project B's certificate"
     );
 
+    // B's agent stays stopped, so nothing brings the container back before B's own teardown.
     assert!(docker_support::exec_vm1_ok(&[
-        "systemctl",
-        "start",
-        &unit_b
+        "podman",
+        "rm",
+        "-f",
+        "jiji-proxy"
     ]));
     run(&config_b, &["server", "teardown", "-y"]);
     assert!(
         !docker_support::exec_vm1_ok(&["test", "-e", certificate]),
-        "the last project's teardown should remove the certificates"
+        "the last project's teardown should remove the certificates even without a container"
     );
 }

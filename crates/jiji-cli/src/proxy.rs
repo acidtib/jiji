@@ -149,6 +149,23 @@ async fn upload_daemon_config(session: &SshSession) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wraps `script` in the host-wide lease every agent takes before it replaces jiji-proxy. Agent
+/// registration and shared proxy removal both run under it.
+pub(crate) fn under_host_lease(script: &str) -> String {
+    under_lease_at(jiji_agent::host_lease::DEFAULT_PATH, script)
+}
+
+pub(crate) fn under_lease_at(lock_path: &str, script: &str) -> String {
+    format!(
+        "mkdir -p $(dirname {lock_path}) && \
+         flock --close --timeout 120 --conflict-exit-code 75 {lock_path} -c {script}; \
+         status=$?; if [ \"$status\" -eq 75 ]; then \
+         echo 'another jiji process has been changing jiji-proxy for over 120 seconds; wait for it to finish and retry' >&2; \
+         fi; exit \"$status\"",
+        script = crate::registry::shell_quote(script),
+    )
+}
+
 async fn recreate(
     session: &SshSession,
     engine: ContainerEngine,

@@ -543,11 +543,12 @@ async fn installs_the_jiji_agent_when_a_local_binary_is_available() {
         "expected the staged agent binary to be self-tested before it is swapped in: {commands:?}"
     );
     assert!(
-        commands.contains(&format!(
-            "install -D -m 0644 /dev/stdin {}",
-            paths.unit_path.display()
-        )),
-        "expected the agent systemd unit to be written: {commands:?}"
+        commands.iter().any(|c| c.contains("flock --close")
+            && c.contains(&format!(
+                "install -D -m 0644 /dev/stdin {}",
+                paths.unit_path.display()
+            ))),
+        "expected the agent systemd unit to be written under the host lease: {commands:?}"
     );
     assert!(
         commands.contains(&format!(

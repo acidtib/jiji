@@ -550,6 +550,12 @@ attachments, and project networking. The shared proxy container and
 host-global ingress state are removed only when no project still uses them.
 A project still uses them while it has a live route or an installed agent unit:
 a stopped proxy lists no routes, so the route list alone is not enough.
+The unit check and the removal are one script under the host lease in
+`host_lease.rs`, and setup writes the agent unit under the same lease, so a
+project setting up concurrently is either seen or waits for the removal to
+finish. A failed unit listing fails the step and removes nothing. Certificates
+and ingress are removed even when the container is already gone, so a retry
+finishes an interrupted teardown.
 Exact names and ownership labels determine scope; teardown must not use broad
 globs or remove another project's resources.
 
