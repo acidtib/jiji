@@ -22,19 +22,14 @@ pub struct ServerTeardownPlan {
     pub project_directory_exists: bool,
 }
 
-/// Fully read-only: label-filtered container listing, existence checks for volume/image/route
-/// candidates, and reading the installed network generation. No destructive operation happens
-/// here.
-pub async fn discover(
+/// Discovers live HTTP and TCP proxy routes belonging to `config.project` on `server_plan`.
+pub async fn discover_project_routes(
     session: &SshSession,
     engine: ContainerEngine,
     config: &Config,
     server_plan: &jiji_network::ServerPlan,
-    include_volumes: bool,
-) -> anyhow::Result<ServerTeardownPlan> {
+) -> anyhow::Result<(Vec<(String, Option<String>)>, Vec<u16>)> {
     let project = config.project.as_str();
-    let containers = container_ops::list_managed_containers(session, engine, project).await?;
-
     let route_candidates = proxy_teardown::compute_route_candidates(config);
     let existing_routes = proxy_teardown::list_routes(session, engine).await?;
     let dns_address = server_plan.dns_address.into();
@@ -59,6 +54,25 @@ pub async fn discover(
                 .any(|route| &route.listen_port == listen_port)
         })
         .collect();
+
+    Ok((proxy_routes, tcp_proxy_routes))
+}
+
+/// Fully read-only: label-filtered container listing, existence checks for volume/image/route
+/// candidates, and reading the installed network generation. No destructive operation happens
+/// here.
+pub async fn discover(
+    session: &SshSession,
+    engine: ContainerEngine,
+    config: &Config,
+    server_plan: &jiji_network::ServerPlan,
+    include_volumes: bool,
+) -> anyhow::Result<ServerTeardownPlan> {
+    let project = config.project.as_str();
+    let containers = container_ops::list_managed_containers(session, engine, project).await?;
+
+    let (proxy_routes, tcp_proxy_routes) =
+        discover_project_routes(session, engine, config, server_plan).await?;
 
     let volumes = if include_volumes {
         let candidates = volume_teardown::compute_candidates(config);

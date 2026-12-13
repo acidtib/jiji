@@ -364,13 +364,31 @@ async fn execute_host_teardown(
         )),
     }
 
-    match proxy_teardown::remove_project_routes(
+    // Re-check live routes after removing the project agent and restarting the host agent so any
+    // route re-applied between discovery and agent removal is also cleared.
+    let mut proxy_routes = plan.proxy_routes.clone();
+    let mut tcp_proxy_routes = plan.tcp_proxy_routes.clone();
+    if let Ok((live_http, live_tcp)) = teardown_plan::discover_project_routes(
         session,
         engine,
-        &plan.proxy_routes,
-        &plan.proxy_routes,
+        config,
+        &network_plan.servers[server_name],
     )
     .await
+    {
+        for route in live_http {
+            if !proxy_routes.contains(&route) {
+                proxy_routes.push(route);
+            }
+        }
+        for port in live_tcp {
+            if !tcp_proxy_routes.contains(&port) {
+                tcp_proxy_routes.push(port);
+            }
+        }
+    }
+
+    match proxy_teardown::remove_project_routes(session, engine, &proxy_routes, &proxy_routes).await
     {
         Ok(results) => {
             for ((host, path_prefix), removed) in results {
@@ -394,8 +412,8 @@ async fn execute_host_teardown(
     match proxy_teardown::remove_project_tcp_routes(
         session,
         engine,
-        &plan.tcp_proxy_routes,
-        &plan.tcp_proxy_routes,
+        &tcp_proxy_routes,
+        &tcp_proxy_routes,
     )
     .await
     {
