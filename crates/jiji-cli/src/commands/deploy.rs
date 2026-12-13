@@ -701,7 +701,7 @@ pub async fn run(
     };
 
     let mutation_pool = SshPool::new(if selected.iter().any(|endpoint| {
-        config.services[&endpoint.service].proxy.is_some()
+        config.services[&endpoint.service].has_proxy_routes()
     }) {
         1
     } else {
@@ -1000,7 +1000,7 @@ async fn select_effective_replica_endpoints(
     let mut ingress_hosts = BTreeSet::new();
     for service_name in service_names {
         let configured = &config.services[*service_name];
-        if configured.proxy.is_some() {
+        if configured.has_proxy_routes() {
             ingress_hosts.extend(configured.servers.iter().cloned());
         }
         let record = match crate::agent_client::call(

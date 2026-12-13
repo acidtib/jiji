@@ -220,6 +220,24 @@ impl server::Handler for TestServer {
             .or_else(|| self.responses.get(&command))
             .or_else(|| {
                 self.responses.iter().find_map(|(pattern, response)| {
+                    let rest = pattern.strip_prefix("PREFIX#")?;
+                    let (expected, prefix) = rest.split_once(':')?;
+                    let expected: usize = expected.parse().ok()?;
+                    if !command.starts_with(prefix) {
+                        return None;
+                    }
+                    let count = self
+                        .received
+                        .lock()
+                        .expect("received mutex poisoned")
+                        .iter()
+                        .filter(|received| received.starts_with(prefix))
+                        .count();
+                    (count == expected).then_some(response)
+                })
+            })
+            .or_else(|| {
+                self.responses.iter().find_map(|(pattern, response)| {
                     pattern
                         .strip_prefix("PREFIX:")
                         .filter(|prefix| command.starts_with(prefix))
@@ -2635,4 +2653,205 @@ async fn doppler_adapter_values_are_staged_once_and_dotenv_is_ignored() {
     );
     assert!(!input.contains("token-from-dotenv"), "staged env: {input}");
     assert!(!stdout.contains("token-from-doppler"), "stdout: {stdout}");
+}
+
+fn write_config_with_routeless_cmd_healthcheck(
+    dir: &std::path::Path,
+    addr: SocketAddr,
+    key_path: &std::path::Path,
+    cmd: &str,
+    interval: &str,
+    deploy_timeout: &str,
+) -> std::path::PathBuf {
+    let config_path = dir.join("deploy.yml");
+    let yaml = format!(
+        r#"
+project: demo
+builder: {{ engine: docker }}
+servers:
+  app:
+    host: {ip}
+    port: {port}
+    keys:
+      - {key_path}
+services:
+  web:
+    image: example/web:latest
+    servers: [app]
+    proxy:
+      healthcheck:
+        cmd: "{cmd}"
+        interval: "{interval}"
+        timeout: "5s"
+        deploy_timeout: "{deploy_timeout}"
+ssh:
+  user: tester
+  keys_only: true
+"#,
+        ip = addr.ip(),
+        port = addr.port(),
+        key_path = key_path.display(),
+    );
+    std::fs::write(&config_path, yaml).expect("write test deploy.yml");
+    config_path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routeless_cmd_healthcheck_gates_deploy_with_configured_interval_and_timeout() {
+    let (dir, key_path, client_key) = setup_test_dir();
+
+    let mut responses = base_healthcheck_deploy_responses();
+    responses.insert(
+        "PREFIX#1:docker exec demo-web-".to_string(),
+        CannedResponse {
+            success: false,
+            stdout: String::new(),
+            stderr: "migrations running".to_string(),
+        },
+    );
+
+    let harness = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let config_path = write_config_with_routeless_cmd_healthcheck(
+        dir.path(),
+        harness.addr,
+        &key_path,
+        "node src/healthcheck.ts",
+        "1s",
+        "12s",
+    );
+
+    let started = std::time::Instant::now();
+    let output = run_jiji_deploy(&config_path, &[]);
+    let elapsed = started.elapsed();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("health check (12s)"),
+        "expected configured deploy_timeout in progress output, stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("health check: migrations running"),
+        "expected first failed attempt to be reported, stdout: {stdout}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "expected deploy to wait for the configured 1s interval between attempts, elapsed: {elapsed:?}"
+    );
+
+    let received = harness.received.lock().unwrap().clone();
+    let cmd_checks: Vec<_> = received
+        .iter()
+        .filter(|command| {
+            command.starts_with("docker exec demo-web-")
+                && command.ends_with(" node src/healthcheck.ts")
+        })
+        .collect();
+    assert_eq!(
+        cmd_checks.len(),
+        2,
+        "expected cmd healthcheck to run twice (fail then pass): {received:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|command| command.contains("grep -qx running")),
+        "routeless cmd healthcheck must not fall back to container readiness: {received:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|command| command.contains("jiji-proxy route apply")),
+        "routeless service must not register a proxy route: {received:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routeless_cmd_healthcheck_failure_preserves_previous_deployment() {
+    let (dir, key_path, client_key) = setup_test_dir();
+    let previous_deployment = "prev0001";
+    let previous_container = format!("demo-web-{previous_deployment}");
+
+    let mut responses = base_healthcheck_deploy_responses();
+    responses.insert(
+        agent_request_command("catalog-list"),
+        active_catalog_response_owned_by_app(previous_deployment, "100.64.0.9"),
+    );
+    responses.insert(
+        "PREFIX:docker exec demo-web-".to_string(),
+        CannedResponse {
+            success: false,
+            stdout: String::new(),
+            stderr: "not listening".to_string(),
+        },
+    );
+    responses.insert(
+        "PREFIX:docker logs --tail 50 demo-web-".to_string(),
+        success("startup error\n"),
+    );
+
+    let harness = spawn_test_server(client_key.public_key().clone(), responses).await;
+    let config_path = write_config_with_routeless_cmd_healthcheck(
+        dir.path(),
+        harness.addr,
+        &key_path,
+        "node src/healthcheck.ts",
+        "1s",
+        "2s",
+    );
+
+    let output = run_jiji_deploy(&config_path, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "expected deploy to fail");
+    assert!(
+        stderr.contains("node src/healthcheck.ts"),
+        "expected failing cmd in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("not listening"),
+        "expected attempt stderr in error: {stderr}"
+    );
+    assert!(
+        stderr.contains("startup error"),
+        "expected candidate log tail in error: {stderr}"
+    );
+
+    let received = harness.received.lock().unwrap().clone();
+    assert!(
+        received.iter().any(|command| {
+            command.starts_with("docker exec demo-web-")
+                && command.ends_with(" node src/healthcheck.ts")
+        }),
+        "expected cmd healthcheck to run: {received:?}"
+    );
+    assert!(
+        received
+            .iter()
+            .any(|command| command.contains("# jiji-request:release-address")),
+        "expected failed candidate lease to be released: {received:?}"
+    );
+    assert!(
+        received.iter().any(|command| {
+            command.starts_with("docker rm -f demo-web-") && !command.contains(&previous_container)
+        }),
+        "expected candidate container to be removed: {received:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|command| command.contains(&previous_container)),
+        "previous deployment container must not be stopped or removed: {received:?}"
+    );
+    let catalog_commits = received
+        .iter()
+        .filter(|command| command.contains("# jiji-request:catalog-commit"))
+        .count();
+    assert_eq!(
+        catalog_commits, 2,
+        "expected only Candidate and Tombstoned commits for the failed candidate (never Active or Draining previous): {received:?}"
+    );
 }

@@ -330,6 +330,7 @@ pub fn validate_config(config: &Config) -> ValidationResult {
     validate_builder(config, &mut errors);
     validate_proxy_hosts(config, &mut errors);
     validate_proxy_has_a_routable_host(config, &mut errors);
+    validate_proxy_healthcheck(config, &mut errors);
     validate_tcp_targets(config, &mut errors);
     validate_host_network_ports(config, &mut errors);
 
@@ -512,6 +513,50 @@ fn validate_proxy_has_a_routable_host(config: &Config, errors: &mut Vec<Validati
                     "Service '{name}' proxy has no `hosts:` configured. jiji-proxy routes HTTP traffic by Host header, so this route can never be reached; add at least one hostname (or a wildcard like '*.example.com'), or set `listen_port` for a raw TCP route that doesn't need one."
                 ),
                 code: "PROXY_HTTP_ROUTE_WITHOUT_HOSTS",
+            });
+        }
+    }
+}
+
+fn validate_proxy_healthcheck(config: &Config, errors: &mut Vec<ValidationError>) {
+    let valid_port = |port: u32| (1..=u32::from(u16::MAX)).contains(&port);
+    for (name, service) in &config.services {
+        let Some(proxy) = &service.proxy else {
+            continue;
+        };
+        if let Some(targets) = &proxy.targets {
+            for (index, target) in targets.iter().enumerate() {
+                if target
+                    .healthcheck
+                    .as_ref()
+                    .and_then(|check| check.path.as_ref())
+                    .is_some()
+                    && !valid_port(target.port)
+                {
+                    errors.push(ValidationError {
+                        path: format!("services.{name}.proxy.targets[{index}].healthcheck.path"),
+                        message: format!(
+                            "Service '{name}' proxy target healthcheck sets `path` with invalid port {}. Set a valid `port:` (1-65535) for an HTTP health check, or use `cmd:` instead.",
+                            target.port
+                        ),
+                        code: "PROXY_HEALTHCHECK_PATH_REQUIRES_PORT",
+                    });
+                }
+            }
+        }
+        if proxy
+            .healthcheck
+            .as_ref()
+            .and_then(|check| check.path.as_ref())
+            .is_some()
+            && !proxy.port.is_some_and(valid_port)
+        {
+            errors.push(ValidationError {
+                path: format!("services.{name}.proxy.healthcheck.path"),
+                message: format!(
+                    "Service '{name}' proxy healthcheck sets `path` without a valid `port`. Set `port:` (1-65535, with a route) for an HTTP health check, or use `cmd:` instead for a service without a route."
+                ),
+                code: "PROXY_HEALTHCHECK_PATH_REQUIRES_PORT",
             });
         }
     }

@@ -235,7 +235,7 @@ pub async fn run(
     }
     let proxy_hosts: BTreeSet<String> = selected
         .iter()
-        .filter(|endpoint| config.services[&endpoint.service].proxy.is_some())
+        .filter(|endpoint| config.services[&endpoint.service].has_proxy_routes())
         .map(|endpoint| endpoint.server.clone())
         .collect();
     for host in proxy_hosts {

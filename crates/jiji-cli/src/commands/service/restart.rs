@@ -162,7 +162,7 @@ pub async fn run(
             LockScope::LogicalReplica { replica_id },
             endpoint.server.clone(),
         ));
-        if service.proxy.is_some() {
+        if service.has_proxy_routes() {
             lock_requests.push(LockRequest::new(
                 LockScope::HostGlobalProxy,
                 endpoint.server.clone(),
@@ -233,8 +233,7 @@ pub async fn run(
                         && config
                             .services
                             .get(&endpoint.service)
-                            .and_then(|service| service.proxy.as_ref())
-                            .is_some()
+                            .is_some_and(jiji_config::Service::has_proxy_routes)
                 });
                 if !serves_proxy {
                     continue;
@@ -395,7 +394,7 @@ pub async fn run(
             let mutation_pool = SshPool::new(
                 if selected
                     .iter()
-                    .any(|endpoint| config.services[&endpoint.service].proxy.is_some())
+                    .any(|endpoint| config.services[&endpoint.service].has_proxy_routes())
                 {
                     1
                 } else {

@@ -684,30 +684,43 @@ services:
   #
   # Health Check Configuration:
   # ==========================
-  # Jiji supports two types of health checks via jiji-proxy:
+  # Jiji supports two types of health checks under `proxy.healthcheck:`:
   #
-  # 1. HTTP Health Checks (default)
+  # 1. HTTP Health Checks
   #    - Uses HTTP GET requests to check container health
+  #    - Requires `port:` (with a proxy route)
   #    - Best for web services with HTTP endpoints
   #    - Example:
   #      healthcheck:
   #        path: /health                  # HTTP endpoint to check (e.g., "/health", "/up")
-  #        interval: 10s                  # Check interval (default: 10s)
+  #        interval: 10s                  # Check interval (default: 2s during deploy, 10s in proxy)
   #        timeout: 5s                    # Request timeout (default: 5s)
   #        deploy_timeout: 30s            # Max wait for initial deployment (default: 30s)
   #
   # 2. Command-based Health Checks
   #    - Executes commands via docker exec or podman exec
   #    - Exit code 0 = healthy, any other exit code = unhealthy
-  #    - Best for non-HTTP services or custom health logic
+  #    - Best for non-HTTP services, custom health logic, or internal `.jiji` services
+  #    - Works without a proxy route: omit `port`, `hosts`, `listen_port`, and `targets` to gate
+  #      an internal service before DNS advertises the new container
   #    - Compatible with distroless/scratch containers
-  #    - Example:
+  #    - Example (routed service):
   #      healthcheck:
   #        cmd: "test -f /app/ready"      # Command to execute (exit 0 = healthy)
   #        cmd_runtime: docker            # Optional: Runtime (docker/podman, auto-detects from builder.engine)
-  #        interval: 10s                  # Check interval (default: 10s)
+  #        interval: 10s                  # Check interval (default: 2s during deploy)
   #        timeout: 5s                    # Command timeout (default: 5s)
   #        deploy_timeout: 30s            # Max wait for initial deployment (default: 30s)
+  #    - Example (internal service with no proxy route):
+  #      internal-api:
+  #        image: example/api:latest
+  #        servers: [vps-prod]
+  #        proxy:
+  #          healthcheck:
+  #            cmd: "node src/healthcheck.ts"
+  #            interval: 2s
+  #            timeout: 5s
+  #            deploy_timeout: 60s
   #
   # Command Health Check Examples:
   # - File-based readiness: cmd: "test -f /app/ready"
@@ -717,8 +730,8 @@ services:
   # - Complex check: cmd: '/app/healthcheck --config "/etc/app.conf"'
   #
   # Notes:
-  # - HTTP (path) and command (cmd) health checks are mutually exclusive
-  # - Health checks are used for both initial deployment and ongoing monitoring
+  # - HTTP (path) checks require a valid `port:` (1-65535); use `cmd:` for services without a route
+  # - Health checks gate deployment cutover; for routed services, HTTP/TCP probes also run in jiji-proxy
   # - Failed health checks during deployment keep old containers running (zero-downtime)
 
   # Admin service with path-based routing

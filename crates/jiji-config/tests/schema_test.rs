@@ -1,4 +1,4 @@
-use jiji_config::{BuildValue, Config};
+use jiji_config::{BuildValue, Config, ProxyConfig};
 
 #[test]
 fn build_context_defaults_to_project_root_when_omitted() {
@@ -48,4 +48,16 @@ services:
         BuildValue::Detailed(build) => assert_eq!(build.context, "./api"),
         BuildValue::Context(_) => panic!("expected the detailed build form"),
     }
+}
+
+#[test]
+fn proxy_has_routes_distinguishes_routed_from_healthcheck_only() {
+    let parse = |yaml: &str| serde_yaml::from_str::<ProxyConfig>(yaml).unwrap();
+
+    assert!(!parse("healthcheck:\n  cmd: node src/healthcheck.ts\n").has_routes());
+    assert!(!parse("targets: []\n").has_routes());
+    assert!(parse("port: 3000\nhosts: [app.example.com]\n").has_routes());
+    assert!(parse("port: 5432\nlisten_port: 5432\n").has_routes());
+    assert!(parse("targets:\n  - port: 3000\n    hosts: [app.example.com]\n").has_routes());
+    assert!(parse("targets:\n  - port: 5432\n    listen_port: 5432\n").has_routes());
 }
