@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.0](https://github.com/acidtib/jiji/compare/jiji-network-v0.9.6...jiji-network-v0.10.0) (2026-12-13)
+
+
+### Features
+
+* **agent:** add a host agent that owns the shared proxy ([#151](https://github.com/acidtib/jiji/issues/151)) ([8e83da8](https://github.com/acidtib/jiji/commit/8e83da868af21fe0a7d2622987c1816c4da48ec0))
+* **agent:** upgrade every project on a host in one step ([#153](https://github.com/acidtib/jiji/issues/153)) ([834dc33](https://github.com/acidtib/jiji/commit/834dc33f34420954e1c6e9fdc8e6c4dd0014d8e3))
+
+
+### Bug Fixes
+
+* **network:** keep bridge and container MAC addresses stable ([#152](https://github.com/acidtib/jiji/issues/152)) ([05861ca](https://github.com/acidtib/jiji/commit/05861cadc22e7531a01a5d7f856b008ac4dd1183))
+
 ## [0.9.6](https://github.com/acidtib/jiji/compare/jiji-network-v0.9.5...jiji-network-v0.9.6) (2026-11-20)
 
 

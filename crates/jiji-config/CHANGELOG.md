@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0](https://github.com/acidtib/jiji/compare/jiji-config-v0.13.1...jiji-config-v0.14.0) (2026-12-13)
+
+
+### Features
+
+* **cli:** resolve ALL_CAPS proxy hosts from secrets ([#147](https://github.com/acidtib/jiji/issues/147)) ([362020b](https://github.com/acidtib/jiji/commit/362020b856022e21c30b9e55d6c26174b62f21d4))
+
+
+### Bug Fixes
+
+* **cli:** run healthcheck for services without a proxy route ([#156](https://github.com/acidtib/jiji/issues/156)) ([9685032](https://github.com/acidtib/jiji/commit/96850322060c30d4c6e737aa3048b62a5dd1e597))
+
 ## [0.13.1](https://github.com/acidtib/jiji/compare/jiji-config-v0.13.0...jiji-config-v0.13.1) (2026-11-20)
 
 
