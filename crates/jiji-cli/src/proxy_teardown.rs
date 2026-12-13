@@ -155,7 +155,7 @@ pub async fn teardown_proxy_container_if_unused(
     let own_unit = jiji_agent::AgentPaths::default_for_project(project).unit_name;
     let script = remove_unused_proxy_script(engine, &own_unit, &SharedPaths::default());
     let result = session
-        .execute(&crate::proxy::under_host_lease(&script))
+        .execute(&crate::proxy::under_install_and_host_lease(&script))
         .await?;
     if !result.success {
         anyhow::bail!(
@@ -236,7 +236,7 @@ fn remove_unused_proxy_script(
          fi\n\
          containers=$({engine} ps --all --format '{{{{.Names}}}}')\n\
          if [ -f {host_unit_path} ]; then\n\
-           systemctl disable --now {host_unit} >/dev/null 2>&1\n\
+           systemctl disable --now {host_unit} >/dev/null 2>&1 || true\n\
            rm -f {host_unit_path}\n\
            systemctl daemon-reload\n\
          fi\n\
@@ -336,10 +336,13 @@ mod tests {
                 },
             );
             let mut command = Command::new("sh");
-            command.arg("-c").arg(crate::proxy::under_lease_at(
-                &self.path("ingress/agent.lock").display().to_string(),
-                &script,
-            ));
+            command
+                .arg("-c")
+                .arg(crate::proxy::under_install_and_host_lease_at(
+                    &self.path("ingress/install.lock").display().to_string(),
+                    &self.path("ingress/agent.lock").display().to_string(),
+                    &script,
+                ));
             command.env(
                 "PATH",
                 format!(
@@ -440,7 +443,7 @@ mod tests {
         assert!(!host.path("host").exists());
     }
 
-    /// Both locks live in the ingress directory; unlinking one while it is held would let a second
+    /// All locks live in the ingress directory; unlinking one while it is held would let a second
     /// holder in.
     #[test]
     fn cleanup_leaves_the_lock_files_in_place() {
@@ -449,8 +452,54 @@ mod tests {
 
         assert!(host.run().status.success());
 
+        assert!(host.path("ingress/install.lock").exists());
         assert!(host.path("ingress/agent.lock").exists());
         assert!(host.path("ingress/lock").exists());
+    }
+
+    #[test]
+    fn teardown_finishes_even_when_disabling_the_host_agent_fails() {
+        let host = FakeHost::new(&[OWN_UNIT], &["jiji-proxy"]);
+        let root = host.root.path().display().to_string();
+        host.fake(
+            "systemctl",
+            &format!("case \"$1\" in list-unit-files) cat {root}/units ;; disable) exit 1 ;; esac"),
+        );
+
+        let output = host.run();
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(!host.path("host-unit").exists());
+        assert!(!host.path("host").exists());
+        assert!(!host.path("certs").exists());
+    }
+
+    #[test]
+    fn teardown_waits_for_a_running_host_install_before_checking_units() {
+        let host = FakeHost::new(&[OWN_UNIT], &["jiji-proxy"]);
+        let held = jiji_agent::host_lease::try_acquire(&host.path("ingress/install.lock"))
+            .unwrap()
+            .expect("install lease is free");
+        let removal = host
+            .command()
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(
+            host.path("units"),
+            format!("{OWN_UNIT} enabled enabled\n{OTHER_UNIT} enabled enabled\n"),
+        )
+        .unwrap();
+        drop(held);
+
+        let output = removal.wait_with_output().unwrap();
+
+        assert!(matches!(
+            outcome(&output),
+            Some(ProxyContainerOutcome::RetainedForAgents(_))
+        ));
+        assert!(host.shared_state_is_intact());
     }
 
     #[test]

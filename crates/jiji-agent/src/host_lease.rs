@@ -13,6 +13,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 pub const DEFAULT_PATH: &str = "/etc/jiji/proxy-ingress/agent.lock";
+pub const INSTALL_LOCK_PATH: &str = "/etc/jiji/proxy-ingress/install.lock";
 
 /// Releases the lease when dropped (closing the fd releases the kernel `flock`).
 pub struct HostLeaseGuard {

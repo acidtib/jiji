@@ -30,6 +30,7 @@ pub struct HostInstall {
     pub version: String,
     pub agent_root: PathBuf,
     pub host_dir: PathBuf,
+    pub install_lock: PathBuf,
     pub unit_dir: PathBuf,
     pub systemctl: PathBuf,
     /// Where the CLI keeps `.jiji/{project}/locks`.
@@ -176,11 +177,11 @@ impl HostInstall {
     }
 
     async fn acquire_lease(&self) -> Result<host_lease::HostLeaseGuard, String> {
-        let path = self.host_dir.join("install.lock");
         let deadline = tokio::time::Instant::now() + self.lock_timeout;
         loop {
-            let lease = host_lease::try_acquire(&path)
-                .map_err(|error| format!("could not lock {}: {error}", path.display()))?;
+            let lease = host_lease::try_acquire(&self.install_lock).map_err(|error| {
+                format!("could not lock {}: {error}", self.install_lock.display())
+            })?;
             if let Some(lease) = lease {
                 return Ok(lease);
             }
@@ -283,12 +284,21 @@ impl HostInstall {
         let mut warnings = Vec::new();
         let http: Vec<LiveRoute> = match self.live_routes("route").await {
             Ok(routes) => routes,
-            Err(error) => return vec![error],
+            Err(error) => {
+                warnings.push(error);
+                Vec::new()
+            }
         };
         let tcp: Vec<LiveTcpRoute> = match self.live_routes("tcp-route").await {
             Ok(routes) => routes,
-            Err(error) => return vec![error],
+            Err(error) => {
+                warnings.push(error);
+                Vec::new()
+            }
         };
+        if http.is_empty() && tcp.is_empty() {
+            return warnings;
+        }
         for project in projects {
             let path = project.paths.project_dir.join(PROXY_ROUTES_FILE);
             let result =
@@ -619,7 +629,7 @@ fn host_problem(
     required: &[&str],
     started: u64,
 ) -> Option<String> {
-    if status.version != version || status.updated_at <= started {
+    if status.version != version || status.pass_started_at() <= started {
         return Some("it has not finished its first pass".to_string());
     }
     if let Some(error) = &status.proxy_error {
@@ -857,6 +867,7 @@ mod tests {
             let mut status = HostStatus {
                 version: NEW.into(),
                 proxy_version: "1.0.0".into(),
+                started_at: u64::MAX,
                 updated_at: u64::MAX,
                 proxy_error: None,
                 projects: Vec::new(),
@@ -927,6 +938,7 @@ mod tests {
                 version: NEW.into(),
                 agent_root: self.path("agents"),
                 host_dir: self.path("host"),
+                install_lock: self.path("install.lock"),
                 unit_dir: self.path("units"),
                 systemctl: self.path("systemctl"),
                 home: self.path("home"),

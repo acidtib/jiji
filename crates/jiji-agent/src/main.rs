@@ -181,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 agent_root: jiji_agent::paths::DEFAULT_ROOT.into(),
                 host_dir: jiji_agent::host_agent::HOST_AGENT_DIR.into(),
+                install_lock: jiji_agent::host_lease::INSTALL_LOCK_PATH.into(),
                 unit_dir: "/etc/systemd/system".into(),
                 systemctl: "systemctl".into(),
                 home: std::env::var_os("HOME")

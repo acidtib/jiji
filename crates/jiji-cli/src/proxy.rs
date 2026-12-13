@@ -88,10 +88,15 @@ pub async fn ensure_proxy(
         });
     }
     let fingerprint = jiji_network::config_fingerprint(engine_kind(engine));
+    let current_state = proxy_state(session, engine, &fingerprint).await?;
     let state = if force {
-        ProxyState::Replace
+        match current_state {
+            ProxyState::Newer => ProxyState::Newer,
+            ProxyState::NewerStopped => ProxyState::NewerStopped,
+            ProxyState::Current | ProxyState::Replace => ProxyState::Replace,
+        }
     } else {
-        proxy_state(session, engine, &fingerprint).await?
+        current_state
     };
     // A newer proxy was installed by another project on this host; replacing it, or rewriting
     // its config, would downgrade every project sharing it.
@@ -105,6 +110,10 @@ pub async fn ensure_proxy(
         }
         ProxyState::NewerStopped => {
             start_newer(session, engine).await?;
+            ProxyStatus::Started
+        }
+        ProxyState::Newer if force => {
+            restart_newer(session, engine).await?;
             ProxyStatus::Started
         }
         ProxyState::Current | ProxyState::Newer => ProxyStatus::AlreadyRunning,
@@ -171,13 +180,31 @@ pub(crate) fn under_host_lease(script: &str) -> String {
     under_lease_at(jiji_agent::host_lease::DEFAULT_PATH, script)
 }
 
+/// Acquires `install.lock` before `agent.lock` in fixed order so teardown never races with a
+/// running `host-install` or deletes `/etc/jiji/host` out from under it.
+pub(crate) fn under_install_and_host_lease(script: &str) -> String {
+    under_install_and_host_lease_at(
+        jiji_agent::host_lease::INSTALL_LOCK_PATH,
+        jiji_agent::host_lease::DEFAULT_PATH,
+        script,
+    )
+}
+
+pub(crate) fn under_install_and_host_lease_at(
+    install_lock: &str,
+    host_lock: &str,
+    script: &str,
+) -> String {
+    under_lease_at(install_lock, &under_lease_at(host_lock, script))
+}
+
 pub(crate) fn under_lease_at(lock_path: &str, script: &str) -> String {
     format!(
         "mkdir -p $(dirname {lock_path}) && \
-         flock --close --timeout 120 --conflict-exit-code 75 {lock_path} -c {script}; \
-         status=$?; if [ \"$status\" -eq 75 ]; then \
+         flock --close --timeout 120 --conflict-exit-code 75 {lock_path} sh -c {script}; \
+         jiji_lock_status=$?; if [ \"$jiji_lock_status\" -eq 75 ]; then \
          echo 'another jiji process has been changing jiji-proxy for over 120 seconds; wait for it to finish and retry' >&2; \
-         fi; exit \"$status\"",
+         fi; exit \"$jiji_lock_status\"",
         script = crate::registry::shell_quote(script),
     )
 }
@@ -250,6 +277,20 @@ async fn start_newer(session: &SshSession, engine: ContainerEngine) -> anyhow::R
     if !result.success {
         anyhow::bail!(
             "jiji-proxy on {} is stopped, newer than this jiji expects, and could not be started: {}. Run `jiji update`, then retry the command.",
+            session.host(),
+            result.stderr.trim()
+        );
+    }
+    wait_until_running(session, engine).await
+}
+
+async fn restart_newer(session: &SshSession, engine: ContainerEngine) -> anyhow::Result<()> {
+    let result = session
+        .execute(&format!("{engine} restart {CONTAINER_NAME}"))
+        .await?;
+    if !result.success {
+        anyhow::bail!(
+            "jiji-proxy on {} is newer than this jiji expects and could not be restarted: {}. Run `jiji update`, then retry the command.",
             session.host(),
             result.stderr.trim()
         );

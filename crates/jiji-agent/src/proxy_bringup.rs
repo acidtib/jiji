@@ -174,99 +174,110 @@ pub async fn ensure_container(
     Ok(ProxyContainer::Ready)
 }
 
-/// Attaches the proxy to one project's bridge and applies that project's ingress rules. Never
-/// touches another project's attachment or rules.
-pub async fn connect_project(
+/// Attaches the proxy to one project's bridge without touching other attachments or ingress rules.
+pub async fn attach_project(engine: Engine, config: &MeshConfig) -> Result<(), String> {
+    ensure_attached(engine, config).await
+}
+
+/// Reads jiji-proxy's container PID and the IPv4 address on its default route. Call after every
+/// project network is attached so the default route has settled.
+pub async fn proxy_ingress_target(engine: Engine) -> Result<(u32, Ipv4Addr), String> {
+    let pid = container_pid(engine).await?;
+    if pid == 0 {
+        return Err("jiji-proxy is not running".to_string());
+    }
+    let address = default_route_address(pid).await?;
+    Ok((pid, address))
+}
+
+/// Applies one project's TCP ingress rules, FORWARD rules, and in-netns relay NAT using the
+/// settled proxy default-route `address`.
+pub async fn apply_project_ingress(
     engine: Engine,
     config: &MeshConfig,
     tcp_routes: &[crate::runtime::TcpRouteSpec],
+    pid: u32,
+    address: Ipv4Addr,
 ) -> Result<(), String> {
-    ensure_attached(engine, config).await?;
-    let pid = container_pid(engine).await?;
-    let address = default_route_address(pid).await?;
-    // The desired listen_port set, not a live query against jiji-proxy's own route table:
-    // `local_reconcile::reconcile_tcp_routes` (run every tick, same as this function) keeps
-    // jiji-proxy's actual TCP routes converged to this exact same config-derived list, so it's
-    // already the correct source of truth for which public ports need a DNAT rule.
     let tcp_ports: Vec<u16> = tcp_routes.iter().map(|route| route.listen_port).collect();
-    // The HTTP 80/443 DNAT lines are Docker-only (Podman's own bridges already publish those
-    // natively -- see `render_nftables`'s doc comment), but a TCP route's public port has no such
-    // native alternative on either engine: `--publish` can only ever publish a fixed port set
-    // declared at container-creation time, incompatible with adding a route without ever
-    // restarting jiji-proxy. So this whole step now runs on Podman too whenever there's at least
-    // one TCP route to expose, not only on Docker -- confirmed live: without this, a Podman host's
-    // TCP routes were pushed into jiji-proxy's own route table successfully but were never actually
-    // reachable from outside the host at all, since nothing ever published or forwarded the public
-    // port to jiji-proxy's internal TCP relay listener.
-    // HTTP lines go in the host-global table; TCP ports go in this project's own table so other
-    // projects' agents never overwrite them.
+    // Docker HTTP ingress and all TCP ingress require an IPv4 public_host to scope nftables DNAT.
+    let validated_host = if engine == Engine::Docker || !tcp_ports.is_empty() {
+        Some(public_host(config)?)
+    } else {
+        None
+    };
     let tcp_table = jiji_network::tcp_ingress_table_name(&config.project_id);
     if tcp_ports.is_empty() {
-        // Best effort: absent when this project never had TCP routes.
         let _ = run("nft", &["delete", "table", "ip", &tcp_table]).await;
     } else {
+        let host = validated_host.ok_or_else(|| "missing public_host".to_string())?;
         apply_ingress_table(
             &tcp_table,
-            &jiji_network::render_nftables(
-                &tcp_table,
-                address,
-                &[public_host(config)?],
-                false,
-                &tcp_ports,
-            ),
+            &jiji_network::render_nftables(&tcp_table, address, &[host], false, &tcp_ports),
         )
         .await?;
     }
 
-    // Unconditional on every engine, unlike the DNAT table above: jiji-proxy always listens on its
-    // two internal HTTP ports regardless of route configuration, and this hook drops genuinely
-    // external traffic to them regardless of which mechanism -- our own DNAT workaround, or an
-    // engine's native `--publish` -- delivered the packet here (confirmed live: Podman's own
-    // *native* HTTP publish path was silently dropped the exact same way a TCP route's DNAT was,
-    // not just traffic through our own added ingress table; see `render_forward_accept_script`'s
-    // own doc comment).
     let forward_script = jiji_network::render_forward_accept_script(address, &tcp_ports);
     crate::bridge_bringup::run_script(&forward_script).await?;
 
-    // The host-side ingress rule above only rewrites the destination *address*, preserving a TCP
-    // route's own port (see `jiji_network::render_nftables`'s doc comment): the remap to
-    // jiji-proxy's fixed internal relay port must happen a second time, inside jiji-proxy's own
-    // container network namespace, or `SO_ORIGINAL_DST` inside jiji-proxy has nothing to recover
-    // (confirmed live -- a rewrite applied in the host's namespace comes back `ENOENT` when queried
-    // from the container's separate one). Always re-applied here (even with an empty `tcp_ports`,
-    // which just clears the table) so a route removed since the last tick doesn't leave a stale
-    // in-netns rewrite behind.
     let relay_table = jiji_network::tcp_relay_table_name(&config.project_id);
     apply_relay_netns_nat(pid, &relay_table, &tcp_ports).await
 }
 
 fn public_host(config: &MeshConfig) -> Result<Ipv4Addr, String> {
-    config
-        .local_runtime
-        .public_host
-        .parse()
-        .map_err(|error| format!("public_host is not a valid IPv4 address: {error}"))
+    config.local_runtime.public_host.parse().map_err(|error| {
+        format!(
+            "public_host '{}' is not a valid IPv4 address: {error}",
+            config.local_runtime.public_host
+        )
+    })
+}
+
+fn collect_http_public_hosts(projects: &[&MeshConfig]) -> (Vec<Ipv4Addr>, Vec<String>) {
+    let mut valid = BTreeSet::new();
+    let mut invalid = Vec::new();
+    for config in projects {
+        match public_host(config) {
+            Ok(address) => {
+                valid.insert(address);
+            }
+            Err(error) => invalid.push(format!("{}: {error}", config.project_id)),
+        }
+    }
+    (valid.into_iter().collect(), invalid)
 }
 
 /// The host-global table for ports 80 and 443, covering the address each project knows the host
 /// by. Docker only; Podman publishes these ports itself.
-pub async fn apply_http_ingress(engine: Engine, projects: &[&MeshConfig]) -> Result<(), String> {
+pub async fn apply_http_ingress(
+    engine: Engine,
+    address: Ipv4Addr,
+    projects: &[&MeshConfig],
+) -> Result<(), String> {
     if engine != Engine::Docker {
         // Older agents left TCP ports in it.
         let _ = run("nft", &["delete", "table", "ip", INGRESS_TABLE]).await;
         return Ok(());
     }
-    let address = default_route_address(container_pid(engine).await?).await?;
-    let public_hosts: BTreeSet<Ipv4Addr> = projects
-        .iter()
-        .filter_map(|config| public_host(config).ok())
-        .collect();
-    let public_hosts: Vec<Ipv4Addr> = public_hosts.into_iter().collect();
-    apply_ingress_table(
-        INGRESS_TABLE,
-        &jiji_network::render_nftables(INGRESS_TABLE, address, &public_hosts, true, &[]),
-    )
-    .await
+    let (public_hosts, invalid) = collect_http_public_hosts(projects);
+    if !public_hosts.is_empty() {
+        apply_ingress_table(
+            INGRESS_TABLE,
+            &jiji_network::render_nftables(INGRESS_TABLE, address, &public_hosts, true, &[]),
+        )
+        .await?;
+    }
+    if !invalid.is_empty() {
+        return Err(format!(
+            "cannot configure Docker HTTP ingress for non-IPv4 server host(s): {}",
+            invalid.join("; ")
+        ));
+    }
+    if !projects.is_empty() && public_hosts.is_empty() {
+        return Err("no project has a valid IPv4 public_host for Docker HTTP ingress".to_string());
+    }
+    Ok(())
 }
 
 /// The proxy's own address on the interface it answers clients through.
@@ -742,5 +753,22 @@ mod tests {
     fn engine_kind_maps_agent_engine_to_bridge_engine_kind() {
         assert_eq!(engine_kind(Engine::Docker), BridgeEngineKind::Docker);
         assert_eq!(engine_kind(Engine::Podman), BridgeEngineKind::Podman);
+    }
+
+    #[test]
+    fn http_public_hosts_reports_non_ipv4_hosts_without_dropping_valid_ones() {
+        let mut valid = crate::runtime::tests::config();
+        valid.project_id = "shop".into();
+        valid.local_runtime.public_host = "203.0.113.10".into();
+
+        let mut hostname = crate::runtime::tests::config();
+        hostname.project_id = "blog".into();
+        hostname.local_runtime.public_host = "web.example.com".into();
+
+        let (hosts, invalid) = collect_http_public_hosts(&[&valid, &hostname]);
+        assert_eq!(hosts, vec![Ipv4Addr::new(203, 0, 113, 10)]);
+        assert_eq!(invalid.len(), 1);
+        assert!(invalid[0].contains("blog"));
+        assert!(invalid[0].contains("web.example.com"));
     }
 }

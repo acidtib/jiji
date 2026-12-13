@@ -811,42 +811,21 @@ async fn setup_agents(
         if let Some(handle) = &progress {
             handle.set_status(&name, "agent: installing");
         }
-        match crate::host_agent::install(
+        let ensure_outcome = match install_host_and_project_agent(
             &session,
+            &name,
             config.builder.engine,
             &config.project,
             &binary_source,
-        )
-        .await
-        {
-            Ok(report) => {
-                for upgraded in &report.upgraded {
-                    Ui::say(&format!("{name}: upgraded jiji-agent for {upgraded}"), 1);
-                }
-                for warning in &report.warnings {
-                    Ui::result_warn(&name, warning);
-                }
-            }
-            Err(error) => {
-                Ui::error(&format!("{name}: {error}"));
-                if let Some(handle) = &progress {
-                    handle.set_status(&name, &format!("agent failed: {error}"));
-                }
-                failures.push((name.clone(), error.to_string()));
-                session.close().await;
-                continue;
-            }
-        }
-        let agent_ready = match agent_install::ensure_agent(
-            &session,
-            config.builder.engine,
-            &config.project,
             &mesh_config,
             &records,
         )
         .await
-        .map(|outcome| outcome.status)
         {
+            Ok(outcome) => Ok(outcome.status),
+            Err(error) => Err(error),
+        };
+        let agent_ready = match ensure_outcome {
             Ok(agent_install::AgentStatus::AlreadyRunning) => {
                 Ui::say(&format!("{name}: jiji agent already running"), 1);
                 if let Some(handle) = &progress {
@@ -930,6 +909,42 @@ async fn setup_agents(
     Ok(())
 }
 
+/// Installs the host agent and then this project's agent. Retries once if a concurrent
+/// last-project teardown removed `/etc/jiji/host` in the window before this project's unit was
+/// registered.
+async fn install_host_and_project_agent(
+    session: &SshSession,
+    name: &str,
+    engine: jiji_config::ContainerEngine,
+    project: &str,
+    binary_source: &agent_distribution::AgentBinarySource,
+    mesh_config: &jiji_agent::runtime::MeshConfig,
+    records: &[jiji_agent::membership::MembershipRecord],
+) -> anyhow::Result<agent_install::AgentOutcome> {
+    for attempt in 0..2 {
+        let report = crate::host_agent::install(session, engine, project, binary_source).await?;
+        for upgraded in &report.upgraded {
+            Ui::say(&format!("{name}: upgraded jiji-agent for {upgraded}"), 1);
+        }
+        for warning in &report.warnings {
+            Ui::result_warn(name, warning);
+        }
+        match agent_install::ensure_agent(session, engine, project, mesh_config, records).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error)
+                if attempt == 0
+                    && error
+                        .downcast_ref::<agent_install::HostAgentAbsentError>()
+                        .is_some() =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("loop always returns on attempt 1")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn setup_proxies(
     config: &Config,
@@ -938,6 +953,16 @@ async fn setup_proxies(
     started_at: std::time::Instant,
     progress: Option<jiji_tui::ServerSetupProgressHandle>,
 ) -> anyhow::Result<()> {
+    if config.builder.engine == jiji_config::ContainerEngine::Docker {
+        let plan = NetworkPlanner::new()
+            .plan(config)
+            .map_err(|error| anyhow::anyhow!("Could not build the proxy network plan: {error}"))?;
+        if plan.enabled {
+            for (name, _) in servers {
+                crate::proxy::parse_public_host(&plan.servers[name])?;
+            }
+        }
+    }
     Ui::section("Configuring Jiji Proxy:");
     let pool = SshPool::new(ssh.max_concurrent_starts as usize);
     let mut connect_operations = Vec::with_capacity(servers.len());

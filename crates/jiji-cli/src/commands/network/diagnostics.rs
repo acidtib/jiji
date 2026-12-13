@@ -248,6 +248,7 @@ async fn shared_proxy_warnings(
         Ok(_) => {}
         Err(error) => warnings.push(error.to_string()),
     }
+    warnings.extend(crate::host_agent::diagnose(session, project).await);
     match co_resident::inspect(session, project).await {
         Ok(agents) => warnings.extend(co_resident::warnings(&agents)),
         Err(error) => warnings.push(error.to_string()),
