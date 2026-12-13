@@ -1834,3 +1834,136 @@ secrets:
         .message
         .contains("Remove secrets_path or the secrets: block"));
 }
+
+#[test]
+fn routeless_cmd_healthcheck_is_accepted() {
+    let raw = parse(
+        r#"
+project: demo
+builder: { engine: podman }
+servers:
+  app: { host: 10.0.0.1 }
+services:
+  api:
+    image: example/api
+    servers: [app]
+    proxy:
+      healthcheck:
+        cmd: node src/healthcheck.ts
+        interval: 2s
+        timeout: 5s
+        deploy_timeout: 60s
+"#,
+    );
+    let result = validate_yaml(&raw);
+    assert!(result.valid, "unexpected errors: {:?}", result.errors);
+}
+
+#[test]
+fn healthcheck_path_without_port_is_rejected() {
+    let raw = parse(
+        r#"
+project: demo
+builder: { engine: podman }
+servers:
+  app: { host: 10.0.0.1 }
+services:
+  api:
+    image: example/api
+    servers: [app]
+    proxy:
+      healthcheck:
+        path: /health
+"#,
+    );
+    let result = validate_yaml(&raw);
+    assert!(!result.valid);
+    let error = result
+        .errors
+        .iter()
+        .find(|error| error.code == "PROXY_HEALTHCHECK_PATH_REQUIRES_PORT")
+        .expect("missing port error");
+    assert_eq!(error.path, "services.api.proxy.healthcheck.path");
+    assert!(error.message.contains("cmd:"), "message: {}", error.message);
+}
+
+#[test]
+fn healthcheck_path_with_hosts_but_no_port_is_rejected() {
+    let raw = parse(
+        r#"
+project: demo
+builder: { engine: podman }
+servers:
+  app: { host: 10.0.0.1 }
+services:
+  api:
+    image: example/api
+    servers: [app]
+    proxy:
+      hosts: [api.example.com]
+      healthcheck:
+        path: /health
+"#,
+    );
+    let result = validate_yaml(&raw);
+    assert!(!result.valid);
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|error| error.code == "PROXY_HEALTHCHECK_PATH_REQUIRES_PORT"),
+        "unexpected errors: {:?}",
+        result.errors
+    );
+}
+
+#[test]
+fn healthcheck_path_with_invalid_port_is_rejected() {
+    for yaml in [
+        r#"
+project: demo
+builder: { engine: podman }
+servers:
+  app: { host: 10.0.0.1 }
+services:
+  api:
+    image: example/api
+    servers: [app]
+    proxy:
+      port: 0
+      hosts: [api.example.com]
+      healthcheck:
+        path: /health
+"#,
+        r#"
+project: demo
+builder: { engine: podman }
+servers:
+  app: { host: 10.0.0.1 }
+services:
+  api:
+    image: example/api
+    servers: [app]
+    proxy:
+      targets:
+        - port: 0
+          hosts: [api.example.com]
+          healthcheck:
+            path: /health
+"#,
+    ] {
+        let result = validate_yaml(&parse(yaml));
+        assert!(
+            !result.valid,
+            "expected invalid port rejection for:\n{yaml}"
+        );
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.code == "PROXY_HEALTHCHECK_PATH_REQUIRES_PORT"),
+            "unexpected errors: {:?}",
+            result.errors
+        );
+    }
+}

@@ -242,7 +242,7 @@ pub async fn run(
         .map(|assignment| assignment.server.clone())
         .chain(removals.iter().map(|assignment| assignment.server.clone()))
         .collect::<BTreeSet<_>>();
-    if service.proxy.is_some() {
+    if service.has_proxy_routes() {
         // Every eligible service host is an ingress owner. This includes a
         // former replica host whose route must be withdrawn on scale-to-zero.
         affected.extend(eligible.iter().cloned());
@@ -300,7 +300,7 @@ pub async fn run(
         },
         seed_name.clone(),
     )];
-    if service.proxy.is_some() {
+    if service.has_proxy_routes() {
         for host in &affected {
             lock_requests.push(LockRequest::new(LockScope::HostGlobalProxy, host.clone()));
         }
@@ -476,7 +476,7 @@ pub async fn run(
             if let Some(p) = &rm_progress {
                 p.finish();
             }
-            if let Some(proxy) = &service.proxy {
+            if let Some(proxy) = service.proxy.as_ref().filter(|proxy| proxy.has_routes()) {
                 let dns_servers: BTreeMap<String, std::net::SocketAddr> = sessions
                     .keys()
                     .map(|server| {

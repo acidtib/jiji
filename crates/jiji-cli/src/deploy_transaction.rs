@@ -451,15 +451,8 @@ async fn deploy_dynamic_endpoint(
         .chain(tcp_targets.iter().map(|target| target.port))
         .collect();
     // Computed early so it can be recorded with the agent alongside the Candidate commit below.
-    let (health_port, health_config) = targets
-        .first()
-        .map(|target| (target.port, target.healthcheck.as_ref()))
-        .or_else(|| {
-            tcp_targets
-                .first()
-                .map(|target| (target.port, target.healthcheck.as_ref()))
-        })
-        .unwrap_or((0, None));
+    let (health_port, health_config) =
+        candidate_health_source(&targets, &tcp_targets, ctx.service.proxy.as_ref());
     let health_plan = health_check::plan_for_candidate(
         ctx.engine,
         &candidate_name,
@@ -534,7 +527,7 @@ async fn deploy_dynamic_endpoint(
     )
     .await?;
 
-    if !ctx.skip_proxy {
+    if !ctx.skip_proxy && (!targets.is_empty() || !tcp_targets.is_empty()) {
         // "Activation" here means confirming jiji-proxy has actually discovered and health-checked
         // this candidate's address, not pushing an address to it (see `RouteTarget`'s doc comment
         // and `proxy_routes::verify_route_address`): each route's static definition is re-applied
@@ -1099,6 +1092,22 @@ async fn finish_orphaned_static_image_cleanup(
     }
 }
 
+fn candidate_health_source<'a>(
+    targets: &'a [RouteTarget],
+    tcp_targets: &'a [TcpRouteTarget],
+    proxy: Option<&'a jiji_config::ProxyConfig>,
+) -> (u16, Option<&'a jiji_config::HealthcheckConfig>) {
+    targets
+        .first()
+        .map(|target| (target.port, target.healthcheck.as_ref()))
+        .or_else(|| {
+            tcp_targets
+                .first()
+                .map(|target| (target.port, target.healthcheck.as_ref()))
+        })
+        .unwrap_or_else(|| (0, proxy.and_then(|proxy| proxy.healthcheck.as_ref())))
+}
+
 fn report_progress(ctx: &EndpointDeploymentContext<'_>, detail: &str) {
     if let Some(progress) = &ctx.progress {
         progress(&ctx.endpoint.identity, detail);
@@ -1176,10 +1185,11 @@ async fn activate_tcp_proxy_routes(
 #[cfg(test)]
 mod tests {
     use super::{
-        health_check_progress_detail, is_dependent_container_error,
+        candidate_health_source, health_check_progress_detail, is_dependent_container_error,
         proxy_activation_progress_detail, RouteTarget,
     };
-    use jiji_config::HealthcheckConfig;
+    use crate::health_check;
+    use jiji_config::{ContainerEngine, HealthcheckConfig, ProxyConfig};
     use std::time::Duration;
 
     #[test]
@@ -1225,6 +1235,36 @@ mod tests {
             proxy_activation_progress_detail(&targets),
             "proxy route (60s)"
         );
+    }
+
+    #[test]
+    fn routeless_proxy_healthcheck_feeds_candidate_plan_with_its_own_timings() {
+        let proxy: ProxyConfig = serde_yaml::from_str(
+            r#"
+healthcheck:
+  cmd: node src/healthcheck.ts
+  interval: 4s
+  timeout: 5s
+  deploy_timeout: 60s
+"#,
+        )
+        .unwrap();
+
+        let (port, healthcheck) = candidate_health_source(&[], &[], Some(&proxy));
+        assert_eq!(port, 0);
+        let plan = health_check::plan_for_candidate(
+            ContainerEngine::Podman,
+            "demo-api-abc",
+            "10.0.0.2".parse().unwrap(),
+            port.into(),
+            healthcheck,
+        );
+        assert_eq!(
+            plan.command,
+            "podman exec --no-session demo-api-abc node src/healthcheck.ts"
+        );
+        assert_eq!(plan.interval, Duration::from_secs(4));
+        assert_eq!(plan.deploy_timeout, Duration::from_secs(60));
     }
 }
 

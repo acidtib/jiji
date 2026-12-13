@@ -372,6 +372,23 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
+    /// Whether this `proxy:` block defines at least one HTTP or raw TCP route.
+    /// A block with only `healthcheck:` gates deployment without registering any proxy route.
+    pub fn has_routes(&self) -> bool {
+        if let Some(targets) = &self.targets {
+            return targets.iter().any(|target| {
+                target.listen_port.is_some()
+                    || target
+                        .hosts
+                        .as_deref()
+                        .is_some_and(|hosts| !hosts.is_empty())
+            });
+        }
+        self.port.is_some()
+            && (self.listen_port.is_some()
+                || self.hosts.as_deref().is_some_and(|hosts| !hosts.is_empty()))
+    }
+
     /// Hosts from both the single-target form and every `targets` entry.
     pub fn all_hosts(&self) -> impl Iterator<Item = &String> {
         let target_hosts = self
@@ -552,6 +569,11 @@ pub struct Service {
 }
 
 impl Service {
+    /// Whether this service configures any HTTP or raw TCP `jiji-proxy` route.
+    pub fn has_proxy_routes(&self) -> bool {
+        self.proxy.as_ref().is_some_and(ProxyConfig::has_routes)
+    }
+
     /// The upstream service name this service depends on, if `network_mode` is `service:<name>`
     /// (Docker Compose's shorthand for sharing another container's network namespace). Naming the
     /// upstream this way is itself the dependency declaration -- there is no separate
