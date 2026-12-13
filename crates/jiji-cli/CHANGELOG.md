@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.15.0](https://github.com/acidtib/jiji/compare/v0.14.1...v0.15.0) (2026-12-13)
+
+
+### Features
+
+* **agent:** add a host agent that owns the shared proxy ([#151](https://github.com/acidtib/jiji/issues/151)) ([8e83da8](https://github.com/acidtib/jiji/commit/8e83da868af21fe0a7d2622987c1816c4da48ec0))
+* **agent:** upgrade every project on a host in one step ([#153](https://github.com/acidtib/jiji/issues/153)) ([834dc33](https://github.com/acidtib/jiji/commit/834dc33f34420954e1c6e9fdc8e6c4dd0014d8e3))
+* **cli:** resolve ALL_CAPS proxy hosts from secrets ([#147](https://github.com/acidtib/jiji/issues/147)) ([362020b](https://github.com/acidtib/jiji/commit/362020b856022e21c30b9e55d6c26174b62f21d4))
+
+
+### Bug Fixes
+
+* **agent:** harden host agent locking, ingress, diagnostics, and restart safety ([#154](https://github.com/acidtib/jiji/issues/154)) ([3d75dc2](https://github.com/acidtib/jiji/commit/3d75dc2451881d33ecb6be9e1649a7d7217283e2))
+* **cli:** keep the shared proxy while another project's agent remains ([#150](https://github.com/acidtib/jiji/issues/150)) ([b604f8b](https://github.com/acidtib/jiji/commit/b604f8b73eb3e05ad5ba5d89e047dcc71c2a7c2f))
+* **cli:** run healthcheck for services without a proxy route ([#156](https://github.com/acidtib/jiji/issues/156)) ([9685032](https://github.com/acidtib/jiji/commit/96850322060c30d4c6e737aa3048b62a5dd1e597))
+* **network:** keep bridge and container MAC addresses stable ([#152](https://github.com/acidtib/jiji/issues/152)) ([05861ca](https://github.com/acidtib/jiji/commit/05861cadc22e7531a01a5d7f856b008ac4dd1183))
+
 ## [0.14.1](https://github.com/acidtib/jiji/compare/v0.14.0...v0.14.1) (2026-11-20)
 
 
