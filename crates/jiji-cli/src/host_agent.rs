@@ -37,7 +37,7 @@ pub async fn install(
     let binary = stage(session, source).await?;
     let command = format!(
         "{binary} host-install --engine {engine} --project {project}; \
-         status=$?; rm -f {}; exit $status",
+         jiji_install_status=$?; rm -f {}; exit $jiji_install_status",
         staged_path().display()
     );
     let mut output = session
@@ -143,14 +143,91 @@ pub async fn wait_ready(
 
 struct Reading {
     host_time: u64,
+    unit_state: String,
     status: Option<HostStatus>,
+}
+
+impl Reading {
+    fn is_active(&self) -> bool {
+        self.unit_state == "active"
+    }
+}
+
+/// Summary of the host agent's live state for `server upgrade`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostAgentInfo {
+    pub active: bool,
+    pub version: Option<String>,
+}
+
+/// Returns `None` when `jiji-host-agent.service` is not installed on the host.
+pub async fn inspect(session: &SshSession) -> anyhow::Result<Option<HostAgentInfo>> {
+    let Some(reading) = read(session).await? else {
+        return Ok(None);
+    };
+    Ok(Some(HostAgentInfo {
+        active: reading.is_active(),
+        version: reading.status.map(|status| status.version),
+    }))
+}
+
+/// Warnings from `jiji-host-agent.service` and its last status file, for `network diagnostics`.
+/// Returns empty when the host has not moved to the host agent yet.
+pub async fn diagnose(session: &SshSession, project: &str) -> Vec<String> {
+    let reading = match read(session).await {
+        Ok(Some(reading)) => reading,
+        Ok(None) => return Vec::new(),
+        Err(error) => return vec![error.to_string()],
+    };
+    diagnose_reading(&reading, &jiji_network::systemd_unit_slug(project))
+}
+
+fn diagnose_reading(reading: &Reading, slug: &str) -> Vec<String> {
+    if !reading.is_active() {
+        return vec![format!(
+            "{HOST_AGENT_UNIT} is not running ({}). Check `journalctl -u {HOST_AGENT_UNIT}` or run \
+             `systemctl start {HOST_AGENT_UNIT}`.",
+            reading.unit_state
+        )];
+    }
+    let Some(status) = &reading.status else {
+        return vec![format!(
+            "{HOST_AGENT_UNIT} has not written a status yet; check `journalctl -u {HOST_AGENT_UNIT}`."
+        )];
+    };
+    let mut warnings = Vec::new();
+    let oldest = reading.host_time.saturating_sub(STATUS_MAX_AGE_SECS);
+    if status.updated_at < oldest {
+        let age = reading.host_time.saturating_sub(status.updated_at);
+        warnings.push(format!(
+            "{HOST_AGENT_UNIT} has not finished a recent pass (last update {age}s ago); check \
+             `journalctl -u {HOST_AGENT_UNIT}`."
+        ));
+    }
+    if let Some(error) = &status.proxy_error {
+        warnings.push(format!("host agent proxy error: {error}"));
+    }
+    if !status.projects.iter().any(|project| project.slug == slug) {
+        warnings.push(format!(
+            "host agent has not found this project ({slug}) yet"
+        ));
+    }
+    for project in &status.projects {
+        if let Some(error) = &project.error {
+            warnings.push(format!("host agent error for {}: {error}", project.slug));
+        }
+    }
+    warnings
 }
 
 /// `None` when the host has no host agent.
 async fn read(session: &SshSession) -> anyhow::Result<Option<Reading>> {
     let result = session
         .execute(&format!(
-            "if [ -f {HOST_AGENT_UNIT_PATH} ]; then date +%s; cat {HOST_AGENT_DIR}/status.json 2>/dev/null || true; fi"
+            "if [ -f {HOST_AGENT_UNIT_PATH} ]; then \
+             state=$(systemctl is-active {HOST_AGENT_UNIT} 2>/dev/null || true); \
+             printf '%s %s\\n' \"$(date +%s)\" \"${{state:-unknown}}\"; \
+             cat {HOST_AGENT_DIR}/status.json 2>/dev/null || true; fi"
         ))
         .await?;
     if !result.success {
@@ -164,22 +241,36 @@ async fn read(session: &SshSession) -> anyhow::Result<Option<Reading>> {
 }
 
 fn parse(output: &str) -> Option<Reading> {
-    let (time, status) = output.split_once('\n')?;
+    let (header, status) = output.split_once('\n')?;
+    let mut parts = header.split_whitespace();
+    let host_time = parts.next()?.parse().ok()?;
+    let unit_state = parts.next().unwrap_or("active").to_string();
     Some(Reading {
-        host_time: time.trim().parse().ok()?,
+        host_time,
+        unit_state,
         status: serde_json::from_str(status.trim()).ok(),
     })
 }
 
 /// Why this project cannot use the proxy yet. `after` requires a pass that began later than that.
 fn problem(reading: &Reading, slug: &str, after: Option<u64>) -> Option<String> {
+    if !reading.is_active() {
+        return Some(format!(
+            "{HOST_AGENT_UNIT} is not running ({})",
+            reading.unit_state
+        ));
+    }
     let Some(status) = &reading.status else {
         return Some("the host agent has not written a status yet".to_string());
     };
-    let oldest = after.map_or(
-        reading.host_time.saturating_sub(STATUS_MAX_AGE_SECS),
-        |after| after + 1,
-    );
+    if let Some(after) = after {
+        if status.pass_started_at() <= after {
+            return Some(
+                "the host agent has not finished a pass after the restart yet".to_string(),
+            );
+        }
+    }
+    let oldest = reading.host_time.saturating_sub(STATUS_MAX_AGE_SECS);
     if status.updated_at < oldest {
         return Some("the host agent has not finished a recent pass".to_string());
     }
@@ -205,6 +296,15 @@ pub async fn ensure_ready(
         return Ok(false);
     };
     let after = if restart {
+        if !reading.is_active() {
+            anyhow::bail!(
+                "{HOST_AGENT_UNIT} is not running ({}) on {}; leaving jiji-proxy running so \
+                 traffic is not interrupted. Start it with `systemctl start {HOST_AGENT_UNIT}` \
+                 or check `journalctl -u {HOST_AGENT_UNIT}`, then retry.",
+                reading.unit_state,
+                session.host()
+            );
+        }
         let result = session
             .execute(&crate::proxy::under_host_lease(
                 &jiji_network::render_remove_command(crate::proxy::engine_kind(engine)),
@@ -248,12 +348,19 @@ mod tests {
     use super::*;
     use jiji_agent::host_agent::ProjectStatus;
 
-    fn reading(updated_at: u64, proxy_error: Option<&str>, project_error: Option<&str>) -> Reading {
+    fn reading(
+        started_at: u64,
+        updated_at: u64,
+        proxy_error: Option<&str>,
+        project_error: Option<&str>,
+    ) -> Reading {
         Reading {
             host_time: 1000,
+            unit_state: "active".into(),
             status: Some(HostStatus {
                 version: "0.8.0".into(),
                 proxy_version: "0.7.0".into(),
+                started_at,
                 updated_at,
                 proxy_error: proxy_error.map(str::to_string),
                 projects: vec![ProjectStatus {
@@ -267,30 +374,69 @@ mod tests {
     #[test]
     fn a_host_without_the_unit_prints_nothing() {
         assert!(parse("").is_none());
-        assert!(parse("1000\n").is_some_and(|reading| reading.status.is_none()));
+        let parsed = parse("1000 active\n").unwrap();
+        assert!(parsed.is_active());
+        assert!(parsed.status.is_none());
+        let stopped = parse("1000 inactive\n").unwrap();
+        assert!(!stopped.is_active());
     }
 
     #[test]
     fn ready_needs_a_recent_pass_without_errors_for_this_project() {
-        assert_eq!(problem(&reading(995, None, None), "shop-1", None), None);
-        assert!(problem(&reading(900, None, None), "shop-1", None).is_some());
-        assert!(problem(&reading(995, None, None), "blog-2", None).is_some());
         assert_eq!(
-            problem(&reading(995, Some("pull failed"), None), "shop-1", None).as_deref(),
+            problem(&reading(990, 995, None, None), "shop-1", None),
+            None
+        );
+        assert!(problem(&reading(890, 900, None, None), "shop-1", None).is_some());
+        assert!(problem(&reading(990, 995, None, None), "blog-2", None).is_some());
+        assert_eq!(
+            problem(
+                &reading(990, 995, Some("pull failed"), None),
+                "shop-1",
+                None
+            )
+            .as_deref(),
             Some("pull failed")
         );
         assert_eq!(
-            problem(&reading(995, None, Some("no bridge")), "shop-1", None).as_deref(),
+            problem(&reading(990, 995, None, Some("no bridge")), "shop-1", None).as_deref(),
             Some("no bridge")
         );
     }
 
     #[test]
-    fn after_a_restart_an_earlier_pass_does_not_count() {
-        assert!(problem(&reading(995, None, None), "shop-1", Some(995)).is_some());
+    fn a_slow_pass_that_just_finished_is_not_treated_as_stale() {
+        // Started 45s ago (e.g., pulling jiji-proxy), finished 2s ago.
         assert_eq!(
-            problem(&reading(996, None, None), "shop-1", Some(995)),
+            problem(&reading(955, 998, None, None), "shop-1", None),
             None
         );
+    }
+
+    #[test]
+    fn after_a_restart_a_pass_that_started_before_the_restart_does_not_count() {
+        assert!(problem(&reading(995, 999, None, None), "shop-1", Some(995)).is_some());
+        assert_eq!(
+            problem(&reading(996, 999, None, None), "shop-1", Some(995)),
+            None
+        );
+    }
+
+    #[test]
+    fn diagnose_reports_inactive_unit_proxy_errors_and_project_errors() {
+        let mut inactive = reading(990, 995, None, None);
+        inactive.unit_state = "failed".into();
+        let warnings = diagnose_reading(&inactive, "shop-1");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("not running (failed)"));
+
+        let broken = reading(990, 995, Some("conflict"), Some("no bridge"));
+        let warnings = diagnose_reading(&broken, "blog-2");
+        assert!(warnings.iter().any(|w| w.contains("conflict")));
+        assert!(warnings.iter().any(|w| w.contains("blog-2")));
+        assert!(warnings.iter().any(|w| w.contains("no bridge")));
+
+        let healthy = reading(990, 995, None, None);
+        assert!(diagnose_reading(&healthy, "shop-1").is_empty());
     }
 }

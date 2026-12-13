@@ -49,7 +49,7 @@ fn host_agent_response(command: &str) -> Option<CannedResponse> {
     }
     command.contains("/etc/jiji/host/status.json").then(|| {
         success(&format!(
-            "1000\n{{\"version\":\"{}\",\"proxy_version\":\"{}\",\"updated_at\":1000,\
+            "1000 active\n{{\"version\":\"{}\",\"proxy_version\":\"{}\",\"started_at\":1000,\"updated_at\":1000,\
              \"projects\":[{{\"slug\":\"{}\"}}]}}\n",
             env!("JIJI_AGENT_BUILD_VERSION"),
             jiji_network::PROXY_VERSION,
@@ -459,9 +459,10 @@ async fn current_versions_are_refreshed_without_recreating_the_proxy() {
     );
 
     let commands = harness.received.lock().unwrap().clone();
-    // Current still refreshes: the binary upload command is present (this mock has no prior
-    // remote file, so the hash check always reports a difference; what matters here is that the
-    // config/unit/membership refresh tail always runs regardless).
+    assert!(
+        !ran_host_install(&commands),
+        "already-current hosts must skip host-install on config-only refresh: {commands:?}"
+    );
     assert!(
         commands
             .iter()
@@ -560,9 +561,9 @@ async fn ahead_versions_are_never_downgraded() {
     // re-imported -- `ensure_agent` runs all three unconditionally whenever it's called at all,
     // regardless of `binary_path`, so the only way to honor this is to never call it here.
     assert!(
-        !commands
-            .iter()
-            .any(|c| c.contains("systemctl") && !c.contains("systemctl list-unit-files")),
+        !commands.iter().any(|c| c.contains("systemctl")
+            && !c.contains("systemctl list-unit-files")
+            && !c.contains("systemctl is-active jiji-host-agent.service")),
         "an ahead host's agent unit must never be touched at all: {commands:?}"
     );
     assert!(

@@ -29,12 +29,28 @@ pub fn status_path(host_dir: &Path) -> PathBuf {
 pub struct HostStatus {
     pub version: String,
     pub proxy_version: String,
+    /// When the reconcile pass began (unix seconds). Used to confirm a pass started after a
+    /// restart or container removal.
+    #[serde(default)]
+    pub started_at: u64,
+    /// When the reconcile pass finished (unix seconds). Used for status freshness checks.
     pub updated_at: u64,
     /// `None` when the shared proxy container is as it should be.
     #[serde(default)]
     pub proxy_error: Option<String>,
     #[serde(default)]
     pub projects: Vec<ProjectStatus>,
+}
+
+impl HostStatus {
+    /// Start timestamp for ordering checks, falling back to `updated_at` for older status files.
+    pub fn pass_started_at(&self) -> u64 {
+        if self.started_at > 0 {
+            self.started_at
+        } else {
+            self.updated_at
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,22 +142,35 @@ pub async fn run_loop(engine: Engine, agent_root: PathBuf, host_dir: PathBuf, in
     }
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 async fn reconcile_once(engine: Engine, agent_root: &Path) -> HostStatus {
+    let started_at = now_secs();
     let mut status = HostStatus {
         version: env!("CARGO_PKG_VERSION").to_string(),
         proxy_version: jiji_network::PROXY_VERSION.to_string(),
-        updated_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
+        started_at,
+        updated_at: started_at,
         proxy_error: None,
         projects: Vec::new(),
     };
+    reconcile_body(engine, agent_root, &mut status).await;
+    sort_projects(&mut status);
+    status.updated_at = now_secs();
+    status
+}
+
+async fn reconcile_body(engine: Engine, agent_root: &Path, status: &mut HostStatus) {
     let (projects, unreadable) = match discover_projects(agent_root) {
         Ok(found) => found,
         Err(error) => {
             status.proxy_error = Some(error);
-            return status;
+            return;
         }
     };
     status.projects = unreadable;
@@ -166,8 +195,7 @@ async fn reconcile_once(engine: Engine, agent_root: &Path) -> HostStatus {
         }
     }
     if ready.is_empty() {
-        sort_projects(&mut status);
-        return status;
+        return;
     }
 
     let configs: Vec<&MeshConfig> = ready.iter().map(|project| &project.config).collect();
@@ -178,30 +206,73 @@ async fn reconcile_once(engine: Engine, agent_root: &Path) -> HostStatus {
         }
         Ok(ProxyContainer::Conflict(error)) | Err(error) => status.proxy_error = Some(error),
     }
-    let configs: Vec<MeshConfig> = ready.iter().map(|project| project.config.clone()).collect();
-    // Continues after a proxy error: a proxy that is running but not as wanted still serves.
+
+    // Attach every project network first so jiji-proxy's default route settles before writing
+    // any HTTP or TCP ingress rule.
+    let mut attached = Vec::new();
     for project in ready {
-        let error = connect_project(engine, &project).await.err();
+        match proxy_bringup::attach_project(engine, &project.config).await {
+            Ok(()) => attached.push(project),
+            Err(error) => status.projects.push(ProjectStatus {
+                slug: project.slug,
+                error: Some(error),
+            }),
+        }
+    }
+    if attached.is_empty() {
+        return;
+    }
+
+    let (pid, address) = match proxy_bringup::proxy_ingress_target(engine).await {
+        Ok(target) => target,
+        Err(error) => {
+            status.proxy_error.get_or_insert(error.clone());
+            for project in attached {
+                status.projects.push(ProjectStatus {
+                    slug: project.slug,
+                    error: Some(error.clone()),
+                });
+            }
+            return;
+        }
+    };
+
+    for project in &attached {
+        let error = apply_project_ingress_and_routes(engine, project, pid, address)
+            .await
+            .err();
         status.projects.push(ProjectStatus {
-            slug: project.slug,
+            slug: project.slug.clone(),
             error,
         });
     }
-    // After the loop: attaching a project's network can move the proxy's default route.
-    let configs: Vec<&MeshConfig> = configs.iter().collect();
-    if let Err(error) = proxy_bringup::apply_http_ingress(engine, &configs).await {
+
+    let attached_configs: Vec<&MeshConfig> =
+        attached.iter().map(|project| &project.config).collect();
+    if let Err(error) = proxy_bringup::apply_http_ingress(engine, address, &attached_configs).await
+    {
         status.proxy_error.get_or_insert(error);
     }
-    sort_projects(&mut status);
-    status
 }
 
 fn sort_projects(status: &mut HostStatus) {
     status.projects.sort_by(|a, b| a.slug.cmp(&b.slug));
 }
 
-async fn connect_project(engine: Engine, project: &HostProject) -> Result<(), String> {
-    proxy_bringup::connect_project(engine, &project.config, &project.routes.tcp_routes).await?;
+async fn apply_project_ingress_and_routes(
+    engine: Engine,
+    project: &HostProject,
+    pid: u32,
+    address: std::net::Ipv4Addr,
+) -> Result<(), String> {
+    proxy_bringup::apply_project_ingress(
+        engine,
+        &project.config,
+        &project.routes.tcp_routes,
+        pid,
+        address,
+    )
+    .await?;
     local_reconcile::reconcile_proxy_routes(engine, &project.config, &project.routes.proxy_routes)
         .await?;
     local_reconcile::reconcile_tcp_routes(engine, &project.config, &project.routes.tcp_routes).await
@@ -277,6 +348,7 @@ mod tests {
         let status = HostStatus {
             version: "1.2.3".into(),
             proxy_version: "0.7.0".into(),
+            started_at: 8,
             updated_at: 10,
             proxy_error: None,
             projects: vec![ProjectStatus {
@@ -290,5 +362,14 @@ mod tests {
             serde_json::from_slice::<HostStatus>(&bytes).unwrap(),
             status
         );
+        assert_eq!(status.pass_started_at(), 8);
+    }
+
+    #[test]
+    fn pass_started_at_falls_back_to_updated_at_for_older_status_files() {
+        let json = r#"{"version":"0.8.0","proxy_version":"0.7.0","updated_at":42}"#;
+        let status: HostStatus = serde_json::from_str(json).unwrap();
+        assert_eq!(status.started_at, 0);
+        assert_eq!(status.pass_started_at(), 42);
     }
 }

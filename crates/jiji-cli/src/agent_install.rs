@@ -15,6 +15,23 @@ use jiji_config::ContainerEngine;
 use jiji_ssh::SshSession;
 use sha2::{Digest, Sha256};
 
+#[derive(Debug)]
+pub struct HostAgentAbsentError {
+    pub host: String,
+}
+
+impl std::fmt::Display for HostAgentAbsentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host agent binary disappeared from {} (a concurrent teardown removed it)",
+            self.host
+        )
+    }
+}
+
+impl std::error::Error for HostAgentAbsentError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentStatus {
     Installed,
@@ -112,24 +129,6 @@ pub async fn ensure_agent(
     run_required(session, &setup, "create the jiji agent's directories").await?;
 
     let was_active = is_unit_active(session, &paths.unit_name).await?;
-    let copied = session
-        .execute(&copy_host_binary_command(
-            &crate::host_agent::binary_path(),
-            &paths.binary_path,
-        ))
-        .await?;
-    if !copied.success {
-        anyhow::bail!(
-            "Could not install the new jiji agent binary on {}: {}. Fix the host error and retry the command.",
-            session.host(),
-            copied.stderr.trim()
-        );
-    }
-    let uploaded = copied
-        .stdout
-        .lines()
-        .any(|line| line.trim() == BINARY_REPLACED_MARKER);
-
     let unit = systemd::render_unit(&paths, project, to_agent_engine(engine));
     write_remote_text(
         session,
@@ -145,7 +144,17 @@ pub async fn ensure_agent(
         &serde_json::to_string(membership)?,
     )
     .await?;
-    register_unit(session, &paths.unit_path, &unit).await?;
+    // Copy the host binary and register this project's unit under the same host lease so a
+    // concurrent last-project teardown either runs before this (detected via HOST_AGENT_ABSENT)
+    // or sees the unit and keeps the shared proxy and host agent.
+    let uploaded = install_binary_and_register_unit(
+        session,
+        &crate::host_agent::binary_path(),
+        &paths.binary_path,
+        &paths.unit_path,
+        &unit,
+    )
+    .await?;
     crate::proxy_routes::write_route_specs(
         session,
         project,
@@ -194,16 +203,29 @@ pub async fn ensure_agent(
 }
 
 const BINARY_REPLACED_MARKER: &str = "JIJI_AGENT_BINARY_REPLACED=1";
+const HOST_AGENT_ABSENT_MARKER: &str = "JIJI_HOST_AGENT_ABSENT=1";
 
-fn copy_host_binary_command(host_binary: &Path, binary: &Path) -> String {
+fn copy_host_binary_and_register_unit_script(
+    host_binary: &Path,
+    binary: &Path,
+    unit_path: &Path,
+) -> String {
     format!(
-        "{SELF_TEST_FUNCTION}if [ -f {binary} ] && [ \"$(sha256sum < {binary})\" = \"$(sha256sum < {host})\" ]; \
-         then exit 0; fi; \
-         cp {host} {staged} || exit 1; {promote} && echo {BINARY_REPLACED_MARKER}",
-        binary = binary.display(),
+        "set -eu; \
+         if [ ! -f {host} ]; then echo {absent}; exit 0; fi; \
+         {SELF_TEST_FUNCTION}\
+         if [ ! -f {binary} ] || [ \"$(sha256sum < {binary})\" != \"$(sha256sum < {host})\" ]; then \
+           cp {host} {staged}; \
+           {{ {promote}; }} </dev/null; \
+           echo {BINARY_REPLACED_MARKER}; \
+         fi; \
+         install -D -m 0644 /dev/stdin {unit_path}",
         host = host_binary.display(),
+        absent = HOST_AGENT_ABSENT_MARKER,
+        binary = binary.display(),
         staged = staged_binary_path(binary).display(),
         promote = promote_staged_binary_command(binary),
+        unit_path = unit_path.display(),
     )
 }
 
@@ -336,25 +358,43 @@ pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The unit file is what marks this project as a user of the shared proxy, so it is written under
-/// the host lease: another project's teardown sees it or has finished removing the proxy.
-async fn register_unit(session: &SshSession, path: &Path, unit: &str) -> anyhow::Result<()> {
-    let command = crate::proxy::under_host_lease(&format!(
-        "install -D -m 0644 /dev/stdin {}",
-        path.display()
+async fn install_binary_and_register_unit(
+    session: &SshSession,
+    host_binary: &Path,
+    binary_path: &Path,
+    unit_path: &Path,
+    unit: &str,
+) -> anyhow::Result<bool> {
+    let command = crate::proxy::under_host_lease(&copy_host_binary_and_register_unit_script(
+        host_binary,
+        binary_path,
+        unit_path,
     ));
     let result = session
         .execute_with_input(&command, unit.as_bytes())
         .await?;
     if !result.success {
         anyhow::bail!(
-            "Could not write {} on {}: {}",
-            path.display(),
+            "Could not install the new jiji agent binary or unit {} on {}: {}. Fix the host error and retry the command.",
+            unit_path.display(),
             session.host(),
             result.stderr.trim()
         );
     }
-    Ok(())
+    if result
+        .stdout
+        .lines()
+        .any(|line| line.trim() == HOST_AGENT_ABSENT_MARKER)
+    {
+        return Err(HostAgentAbsentError {
+            host: session.host().to_string(),
+        }
+        .into());
+    }
+    Ok(result
+        .stdout
+        .lines()
+        .any(|line| line.trim() == BINARY_REPLACED_MARKER))
 }
 
 pub(crate) async fn write_remote_bytes(
@@ -474,24 +514,51 @@ mod tests {
     }
 
     #[test]
-    fn the_host_binary_is_copied_only_when_it_differs() {
+    fn the_host_binary_is_copied_only_when_it_differs_and_writes_the_unit() {
+        use std::io::Write;
         let dir = tempfile::tempdir().expect("tempdir");
         let host = dir.path().join("host-agent");
         let binary = dir.path().join("jiji-agent");
+        let unit = dir.path().join("jiji-agent-demo.service");
         write_script(&host, "echo new");
-        let copy = || {
-            let output = run_sh(&copy_host_binary_command(&host, &binary), None);
+        let run = |host_path: &Path| {
+            let script = copy_host_binary_and_register_unit_script(host_path, &binary, &unit);
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn sh");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(b"[Unit]\nDescription=demo\n")
+                .expect("write unit");
+            let output = child.wait_with_output().expect("wait");
             assert!(output.status.success(), "{output:?}");
-            String::from_utf8_lossy(&output.stdout).contains(BINARY_REPLACED_MARKER)
+            String::from_utf8_lossy(&output.stdout).into_owned()
         };
 
-        assert!(copy(), "first install");
-        assert!(!copy(), "unchanged");
+        assert!(run(&host).contains(BINARY_REPLACED_MARKER), "first install");
+        assert_eq!(
+            std::fs::read_to_string(&unit).unwrap(),
+            "[Unit]\nDescription=demo\n"
+        );
+        assert!(!run(&host).contains(BINARY_REPLACED_MARKER), "unchanged");
         write_script(&binary, "echo old");
-        assert!(copy(), "changed");
+        assert!(run(&host).contains(BINARY_REPLACED_MARKER), "changed");
         assert!(std::fs::read_to_string(previous_binary_path(&binary))
             .unwrap()
             .contains("echo old"));
+
+        // If a concurrent teardown removed the host binary, report it without writing a unit.
+        std::fs::remove_file(&unit).unwrap();
+        let missing = dir.path().join("missing-host-agent");
+        assert!(run(&missing).contains(HOST_AGENT_ABSENT_MARKER));
+        assert!(!unit.exists());
     }
 
     /// Stub `systemctl`/`journalctl` and a fake agent whose `ping` succeeds only when the binary

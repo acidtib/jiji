@@ -208,7 +208,7 @@ fn success(stdout: &str) -> CannedResponse {
     }
 }
 
-const NO_HOST_AGENT: &str = "if [ -f /etc/systemd/system/jiji-host-agent.service ]; then date +%s; cat /etc/jiji/host/status.json 2>/dev/null || true; fi";
+const NO_HOST_AGENT: &str = "if [ -f /etc/systemd/system/jiji-host-agent.service ]; then state=$(systemctl is-active jiji-host-agent.service 2>/dev/null || true); printf '%s %s\\n' \"$(date +%s)\" \"${state:-unknown}\"; cat /etc/jiji/host/status.json 2>/dev/null || true; fi";
 
 /// What a host answers once the host agent has been installed and has connected the project.
 fn host_agent_response(command: &str) -> Option<CannedResponse> {
@@ -224,7 +224,7 @@ fn host_agent_response(command: &str) -> Option<CannedResponse> {
     }
     command.contains("/etc/jiji/host/status.json").then(|| {
         success(&format!(
-            "1000\n{{\"version\":\"{}\",\"proxy_version\":\"{}\",\"updated_at\":1000,\
+            "1000 active\n{{\"version\":\"{}\",\"proxy_version\":\"{}\",\"started_at\":1000,\"updated_at\":1000,\
              \"projects\":[{{\"slug\":\"{}\"}}]}}\n",
             env!("JIJI_AGENT_BUILD_VERSION"),
             jiji_network::PROXY_VERSION,
@@ -1220,10 +1220,10 @@ async fn proxy_restart_forces_pull_remove_and_recreate() {
         "expected one flock-wrapped rm+run command: {commands:?}"
     );
     assert!(
-        !commands
+        commands
             .iter()
             .any(|command| command.contains("index .Config.Labels \"jiji.proxy-config\"")),
-        "force restart must skip the fingerprint inspection"
+        "force restart checks the existing proxy version first so it cannot downgrade a newer one: {commands:?}"
     );
     assert!(
         commands.iter().any(|command| command
@@ -1236,6 +1236,56 @@ async fn proxy_restart_forces_pull_remove_and_recreate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn proxy_restart_restarts_a_newer_proxy_in_place_without_downgrading() {
+    let client_key =
+        PrivateKey::random(&mut rng(), Algorithm::Ed25519).expect("generate client key");
+    let mut responses = HashMap::new();
+    responses.insert(NO_HOST_AGENT.to_string(), success(""));
+    responses.insert(
+        "docker inspect jiji-proxy --format '{{.State.Status}} {{index .Config.Labels \"jiji.proxy-config\"}} {{.Config.Image}}'".to_string(),
+        success("running v1-docker ghcr.io/acidtib/jiji-proxy:v99.0.0\n"),
+    );
+    responses.insert(
+        "docker inspect jiji-proxy --format '{{.State.Status}}'".to_string(),
+        success("running\n"),
+    );
+    let (addr, received, _stdin) =
+        spawn_test_server(client_key.public_key().clone(), responses).await;
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(
+        &key_path,
+        client_key
+            .to_openssh(LineEnding::LF)
+            .expect("encode key as openssh")
+            .as_bytes(),
+    )
+    .expect("write key file");
+    let config_path = write_config(dir.path(), addr, &key_path);
+
+    let output = run_jiji_proxy_restart(&config_path);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let commands = received.lock().expect("received mutex poisoned");
+    assert!(
+        commands
+            .iter()
+            .any(|command| command == "docker restart jiji-proxy"),
+        "expected in-place restart for newer proxy: {commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.contains("container rm -f jiji-proxy")
+                || command.contains("docker pull")),
+        "newer proxy must not be replaced or downgraded: {commands:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn proxy_restart_leaves_the_rebuild_to_the_host_agent() {
     let client_key =
         PrivateKey::random(&mut rng(), Algorithm::Ed25519).expect("generate client key");
@@ -1243,7 +1293,10 @@ async fn proxy_restart_leaves_the_rebuild_to_the_host_agent() {
     let mut responses = HashMap::new();
     // Read before the restart, again for the restart time, then until a later pass shows up.
     for read in ["#1", "#2"] {
-        responses.insert(format!("{NO_HOST_AGENT}{read}"), success("999\n{}\n"));
+        responses.insert(
+            format!("{NO_HOST_AGENT}{read}"),
+            success("999 active\n{}\n"),
+        );
     }
     responses.insert(NO_HOST_AGENT.to_string(), after_restart);
     let (addr, received, _stdin) =
@@ -1280,6 +1333,43 @@ async fn proxy_restart_leaves_the_rebuild_to_the_host_agent() {
             .any(|command| command.contains("docker run --name jiji-proxy")
                 || command.contains("docker pull")),
         "{commands:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_restart_refuses_to_remove_proxy_when_host_agent_is_stopped() {
+    let client_key =
+        PrivateKey::random(&mut rng(), Algorithm::Ed25519).expect("generate client key");
+    let mut responses = HashMap::new();
+    responses.insert(NO_HOST_AGENT.to_string(), success("1000 inactive\n{}\n"));
+    let (addr, received, _stdin) =
+        spawn_test_server(client_key.public_key().clone(), responses).await;
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(
+        &key_path,
+        client_key
+            .to_openssh(LineEnding::LF)
+            .expect("encode key as openssh")
+            .as_bytes(),
+    )
+    .expect("write key file");
+    let config_path = write_config(dir.path(), addr, &key_path);
+
+    let output = run_jiji_proxy_restart(&config_path);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("leaving jiji-proxy running"),
+        "expected refusal message: {stderr}"
+    );
+    let commands = received.lock().expect("received mutex poisoned");
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.contains("container rm -f jiji-proxy")),
+        "proxy must not be removed while host agent is stopped: {commands:?}"
     );
 }
 

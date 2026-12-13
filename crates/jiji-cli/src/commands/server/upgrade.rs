@@ -98,6 +98,27 @@ fn classify(read: Result<String, String>, required: &str) -> ComponentRead {
 struct HostRead {
     agent: ComponentRead,
     proxy: ComponentRead,
+    host_agent: Option<crate::host_agent::HostAgentInfo>,
+}
+
+fn host_agent_is_current(info: Option<&crate::host_agent::HostAgentInfo>) -> bool {
+    let Some(info) = info else {
+        return false;
+    };
+    if !info.active {
+        return false;
+    }
+    let Some(version) = info.version.as_deref() else {
+        return false;
+    };
+    matches!(
+        classify(
+            Ok(version.to_string()),
+            crate::version_requirements::AGENT_BUILD_VERSION
+        )
+        .status,
+        VersionStatus::Current | VersionStatus::Ahead
+    )
 }
 
 async fn read_agent_version(session: &SshSession, project: &str) -> Result<String, String> {
@@ -238,6 +259,7 @@ pub async fn run(
                             found: None,
                             status: VersionStatus::Unavailable,
                         },
+                        host_agent: None,
                     },
                 );
             }
@@ -304,25 +326,40 @@ pub async fn run(
                             read_proxy_version(&session, engine).await,
                             jiji_network::PROXY_VERSION,
                         );
+                        let host_agent = crate::host_agent::inspect(&session).await.ok().flatten();
                         let neighbors = co_resident::inspect(&session, &project).await;
-                        (name, agent, proxy, neighbors)
+                        (name, agent, proxy, host_agent, neighbors)
                     }
                 }
             })
             .collect();
         let mut neighbor_warnings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut co_resident_upgrades: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, agent, proxy, neighbors) in pool.execute_concurrent(read_operations).await {
+        for (name, agent, proxy, host_agent, neighbors) in
+            pool.execute_concurrent(read_operations).await
+        {
             match neighbors {
                 Ok(neighbors) => {
                     let (older, current): (Vec<_>, Vec<_>) = neighbors
                         .into_iter()
                         .partition(co_resident::CoResidentAgent::older_than_this_cli);
-                    co_resident_upgrades.insert(
-                        name.clone(),
-                        older.iter().map(|agent| agent.describe()).collect(),
-                    );
-                    neighbor_warnings.insert(name.clone(), co_resident::warnings(&current));
+                    if matches!(agent.status, VersionStatus::Ahead) {
+                        let mut warnings = co_resident::warnings(&current);
+                        for old in &older {
+                            warnings.push(format!(
+                                "{} is older, but this host runs a newer jiji-agent ({}); upgrade this host with a newer jiji CLI.",
+                                old.describe(),
+                                describe_found(&agent)
+                            ));
+                        }
+                        neighbor_warnings.insert(name.clone(), warnings);
+                    } else {
+                        co_resident_upgrades.insert(
+                            name.clone(),
+                            older.iter().map(|agent| agent.describe()).collect(),
+                        );
+                        neighbor_warnings.insert(name.clone(), co_resident::warnings(&current));
+                    }
                 }
                 Err(error) => {
                     neighbor_warnings.insert(
@@ -341,21 +378,42 @@ pub async fn run(
                 ),
                 1,
             );
-            reads.insert(name, HostRead { agent, proxy });
+            reads.insert(
+                name,
+                HostRead {
+                    agent,
+                    proxy,
+                    host_agent,
+                },
+            );
         }
 
         Ui::section("Plan:");
         let mut any_outdated = false;
+        let mut hosts_needing_install: BTreeSet<String> = BTreeSet::new();
         for (name, read) in &reads {
-            if matches!(
+            let host_current = host_agent_is_current(read.host_agent.as_ref());
+            let needs_upgrade = matches!(
                 read.agent.status,
                 VersionStatus::Outdated | VersionStatus::NotResponding
-            ) || matches!(read.proxy.status, VersionStatus::Outdated)
-                || co_resident_upgrades
-                    .get(name)
-                    .is_some_and(|agents| !agents.is_empty())
-            {
+            ) || matches!(
+                read.proxy.status,
+                VersionStatus::Outdated | VersionStatus::NotResponding
+            ) || co_resident_upgrades
+                .get(name)
+                .is_some_and(|agents| !agents.is_empty())
+                || (!matches!(
+                    read.agent.status,
+                    VersionStatus::Unavailable | VersionStatus::Ahead
+                ) && !host_current);
+            if needs_upgrade {
                 any_outdated = true;
+                if !matches!(
+                    read.agent.status,
+                    VersionStatus::Unavailable | VersionStatus::Ahead
+                ) {
+                    hosts_needing_install.insert(name.clone());
+                }
             }
             Ui::say(&format!("{name}:"), 1);
             Ui::say(
@@ -376,6 +434,29 @@ pub async fn run(
                 ),
                 2,
             );
+            if !matches!(
+                read.agent.status,
+                VersionStatus::Unavailable | VersionStatus::Ahead
+            ) && !host_current
+            {
+                let (found, action) = match &read.host_agent {
+                    None => ("not installed".to_string(), "install"),
+                    Some(info) if !info.active => ("not running".to_string(), "repair"),
+                    Some(info) => (
+                        info.version
+                            .as_deref()
+                            .map_or_else(|| "unknown".to_string(), |v| format!("v{v}")),
+                        "upgrade",
+                    ),
+                };
+                Ui::say(
+                    &format!(
+                        "jiji-host-agent: {found} -> required v{} [{action}]",
+                        crate::version_requirements::AGENT_BUILD_VERSION
+                    ),
+                    2,
+                );
+            }
             for agent in co_resident_upgrades.get(name).into_iter().flatten() {
                 Ui::say(
                     &format!(
@@ -425,18 +506,52 @@ pub async fn run(
             .collect();
 
         Ui::section("Upgrading Hosts:");
-        let binary_source = agent_distribution::resolve_agent_binary_source(
-            "jiji server upgrade requires the authoritative jiji agent",
-            |version| {
-                format!(
-                    "No local jiji-agent binary found; installing jiji-agent v{version} from the \
-                     release on hosts that need it."
-                )
-            },
-        )
-        .await?;
-        let (reports, host_errors) =
-            upgrade_hosts(&config, &agent_reads, &sessions, &binary_source).await;
+        let (mut reports, host_errors) = if hosts_needing_install.is_empty() {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            let binary_source = agent_distribution::resolve_agent_binary_source(
+                "jiji server upgrade requires the authoritative jiji agent",
+                |version| {
+                    format!(
+                        "No local jiji-agent binary found; installing jiji-agent v{version} from the \
+                         release on hosts that need it."
+                    )
+                },
+            )
+            .await?;
+            let install_targets: BTreeMap<String, ComponentRead> = agent_reads
+                .iter()
+                .filter(|(name, _)| hosts_needing_install.contains(*name))
+                .map(|(name, read)| (name.clone(), read.clone()))
+                .collect();
+            upgrade_hosts(&config, &install_targets, &sessions, &binary_source).await
+        };
+        // Already-current hosts skip `host_agent::install` (avoiding a GitHub fetch and host
+        // agent restart on a config-only refresh), but still receive config/membership refresh
+        // unless an earlier host failed.
+        if host_errors.is_empty() {
+            for name in agent_reads.keys() {
+                if !reports.contains_key(name) {
+                    let version = reads
+                        .get(name)
+                        .and_then(|read| read.host_agent.as_ref())
+                        .and_then(|info| info.version.clone())
+                        .unwrap_or_else(|| {
+                            crate::version_requirements::AGENT_BUILD_VERSION.to_string()
+                        });
+                    Ui::result_ok(name, &format!("host agent v{version} (already current)"));
+                    reports.insert(
+                        name.clone(),
+                        InstallReport {
+                            version,
+                            upgraded: Vec::new(),
+                            warnings: Vec::new(),
+                            kept_newer: false,
+                        },
+                    );
+                }
+            }
+        }
         let agent_targets: Vec<(String, NamedServer)> = reachable
             .iter()
             .filter(|(name, _)| reports.contains_key(name))
