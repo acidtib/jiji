@@ -1,4 +1,3 @@
-use anyhow::Context;
 use jiji_agent::api::{ApiResult, Request, RequestBody, ResponseBody};
 use jiji_agent::AgentPaths;
 use jiji_ssh::SshSession;
@@ -84,8 +83,11 @@ pub async fn catalog(
 pub async fn check_version(session: &SshSession, project: &str, host: &str) -> anyhow::Result<()> {
     let response = call(session, project, None, RequestBody::Health)
         .await
-        .with_context(|| {
-            format!("Could not reach jiji-agent on '{host}'. Run `jiji server setup` to install or repair it.")
+        .map_err(|error| {
+            tracing::debug!(host, error = %error, "jiji-agent health check failed");
+            anyhow::anyhow!(
+                "Could not reach jiji-agent on '{host}'. Run `jiji server setup` to install or repair it."
+            )
         })?;
     match response {
         ResponseBody::Health { version, .. } => crate::version_requirements::check_min_version(

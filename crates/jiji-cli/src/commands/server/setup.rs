@@ -4,6 +4,7 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use jiji_agent::membership::{
     MembershipRecord, MembershipScope, MembershipState, MembershipView,
     MEMBERSHIP_PROTOCOL_VERSION, MEMBERSHIP_SCHEMA_VERSION,
@@ -336,11 +337,9 @@ pub async fn run(
                 }
                 network::setup::reconcile_for_server_setup(&config, &network_plan, &target_names)
                     .await
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                "Container engine setup succeeded, but complete network setup failed: {error}"
-            )
-                    })?;
+                    .context(
+                        "Container engine setup succeeded, but complete network setup failed",
+                    )?;
                 for (name, _) in &servers {
                     setup_handle.set_status(name, "network: ready");
                 }
@@ -848,11 +847,11 @@ async fn setup_agents(
                 true
             }
             Err(error) => {
-                Ui::error(&format!("{name}: {error}"));
+                Ui::error(&format!("{name}: {error:#}"));
                 if let Some(handle) = &progress {
-                    handle.set_status(&name, &format!("agent failed: {error}"));
+                    handle.set_status(&name, &format!("agent failed: {error:#}"));
                 }
-                failures.push((name.clone(), error.to_string()));
+                failures.push((name.clone(), format!("{error:#}")));
                 false
             }
         };
@@ -864,11 +863,11 @@ async fn setup_agents(
             )
             .await
             {
-                Ui::error(&format!("{name}: {error}"));
+                Ui::error(&format!("{name}: {error:#}"));
                 if let Some(handle) = &progress {
-                    handle.set_status(&name, &format!("membership failed: {error}"));
+                    handle.set_status(&name, &format!("membership failed: {error:#}"));
                 }
-                failures.push((name.clone(), error.to_string()));
+                failures.push((name.clone(), format!("{error:#}")));
             } else if let Some(handle) = &progress {
                 handle.set_status(&name, "agent: membership pushed");
             }
@@ -1012,22 +1011,22 @@ async fn setup_proxies(
                 .await;
             }
             Err(error) => {
-                Ui::error(&format!("{name}: {error}"));
+                Ui::error(&format!("{name}: {error:#}"));
                 if let Some(handle) = &progress {
-                    handle.mark_failed(name, &error.to_string());
+                    handle.mark_failed(name, &format!("{error:#}"));
                 }
                 audit::record(
                     &session,
                     &config.project,
                     "server_setup",
                     AuditStatus::Failed,
-                    format!("jiji-proxy setup failed: {error}"),
+                    format!("jiji-proxy setup failed: {error:#}"),
                     Some(&LockScope::HostRuntime.to_string()),
                     None,
                     Some(started_at.elapsed()),
                 )
                 .await;
-                failures.push((name.clone(), error.to_string()));
+                failures.push((name.clone(), format!("{error:#}")));
             }
         }
         session.close().await;

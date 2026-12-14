@@ -148,6 +148,14 @@ impl server::Handler for TestServer {
             self.responses
                 .get(&format!("{command}#{occurrence}"))
                 .or_else(|| self.responses.get(&command))
+                .or_else(|| {
+                    self.responses.iter().find_map(|(pattern, response)| {
+                        pattern
+                            .strip_prefix("contains:")
+                            .filter(|needle| command.contains(*needle))
+                            .map(|_| response)
+                    })
+                })
                 .cloned()
                 .or_else(|| host_agent_response(&command))
                 .unwrap_or_else(|| success(""))
@@ -1978,5 +1986,79 @@ async fn import_reports_nothing_to_import_when_a_live_catalog_record_already_exi
             .iter()
             .any(|command| command.contains("# jiji-request:catalog-commit")),
         "a live replica must never be committed over"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn surfaces_network_preflight_conflict_cause_chain_and_cidr_suggestion() {
+    let client_key =
+        PrivateKey::random(&mut rng(), Algorithm::Ed25519).expect("generate client key");
+    let (_management_cidr, container_cidr) = jiji_network::project_cidrs("testproject");
+    let mut responses = HashMap::new();
+    responses.insert("which docker".to_string(), success(""));
+    responses.insert(
+        "docker --version".to_string(),
+        success("Docker version 99.0.0, build abcdef\n"),
+    );
+    add_network_setup_responses(&mut responses);
+    responses.insert(
+        "contains:for range_file in /etc/jiji/network/*/current/address-ranges;".to_string(),
+        success(&format!(
+            "RANGE revisa-cloud-deadbeef 198.18.75.0/24 {container_cidr}\n\
+             RANGE prothean-11111111 198.18.0.0/24 100.64.0.0/16\n"
+        )),
+    );
+
+    let (addr, _received, _stdin) =
+        spawn_test_server(client_key.public_key().clone(), responses).await;
+
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(
+        &key_path,
+        client_key
+            .to_openssh(LineEnding::LF)
+            .expect("encode key as openssh")
+            .as_bytes(),
+    )
+    .expect("write key file");
+
+    let config_path = write_config(dir.path(), addr, &key_path);
+    let output = run_jiji_server_setup(&config_path);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "expected conflict failure, stdout: {stdout}, stderr: {stderr}"
+    );
+    assert!(stdout.contains("Preflight:"), "stdout: {stdout}");
+    assert!(
+        stderr.contains("FAIL web1") && stderr.contains("revisa-cloud-deadbeef"),
+        "expected per-host preflight failure in stderr: {stderr}"
+    );
+    let error_line = stderr
+        .lines()
+        .find(|line| line.contains("Error: Server setup failed:"))
+        .unwrap_or_else(|| panic!("expected top-level error line in stderr: {stderr}"));
+    assert!(
+        error_line.contains("Container engine setup succeeded, but complete network setup failed"),
+        "error line: {error_line}"
+    );
+    assert!(
+        error_line.contains("Network reconciliation failed for stale host(s): web1 (mesh)"),
+        "error line: {error_line}"
+    );
+    assert!(
+        error_line.contains("revisa-cloud-deadbeef"),
+        "expected conflicting project in top-level error chain: {error_line}"
+    );
+    assert!(
+        error_line.contains(&container_cidr),
+        "expected conflicting CIDR in top-level error chain: {error_line}"
+    );
+    assert!(
+        error_line.contains("management_cidr:") && error_line.contains("container_cidr:"),
+        "expected concrete CIDR suggestion in top-level error chain: {error_line}"
     );
 }
