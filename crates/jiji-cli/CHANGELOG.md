@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1](https://github.com/acidtib/jiji/compare/v0.15.0...v0.15.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cli:** surface network preflight conflict errors and suggest free CIDRs ([#157](https://github.com/acidtib/jiji/issues/157)) ([fdb0390](https://github.com/acidtib/jiji/commit/fdb0390a2dd10ebbb8e2da87afe35a8228c2462a))
+
 ## [0.15.0](https://github.com/acidtib/jiji/compare/v0.14.1...v0.15.0) (2026-12-13)
 
 
