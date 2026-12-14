@@ -78,7 +78,7 @@ pub async fn run() {
         Some(Commands::Init) => {
             if let Err(err) = commands::init::run(cli.environment.as_deref()) {
                 println!();
-                jiji_tui::Ui::error(&format!("Initialization failed: {err}"));
+                jiji_tui::Ui::error(&format!("Initialization failed: {err:#}"));
                 if err.downcast_ref::<jiji_config::ConfigError>().is_some() {
                     jiji_tui::Ui::say(
                         "Configuration validation failed. Please check the template or try again.",
@@ -96,7 +96,7 @@ pub async fn run() {
         Some(Commands::Update { check, release }) => {
             if let Err(err) = commands::update::run(*check, release.as_deref()).await {
                 println!();
-                jiji_tui::Ui::error(&format!("Update failed: {err}"));
+                jiji_tui::Ui::error(&format!("Update failed: {err:#}"));
                 std::process::exit(1);
             }
         }
@@ -127,7 +127,7 @@ pub async fn run() {
             .await
             {
                 println!();
-                jiji_tui::Ui::error(&format!("Deploy failed: {err}"));
+                jiji_tui::Ui::error(&format!("Deploy failed: {err:#}"));
                 if err.downcast_ref::<jiji_config::ConfigError>().is_some() {
                     jiji_tui::Ui::say(
                         "Configuration validation failed. Please check your deploy config and try again.",
@@ -156,7 +156,7 @@ pub async fn run() {
             .await
             {
                 println!();
-                jiji_tui::Ui::error(&format!("Build failed: {err}"));
+                jiji_tui::Ui::error(&format!("Build failed: {err:#}"));
                 jiji_tui::Ui::say("Please check the error above and try again", 1);
                 std::process::exit(1);
             }
@@ -180,7 +180,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Server setup failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Server setup failed: {err:#}"));
                     if err.downcast_ref::<jiji_config::ConfigError>().is_some() {
                         jiji_tui::Ui::say(
                             "Configuration validation failed. Please check your deploy config and try again.",
@@ -209,7 +209,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Server teardown failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Server teardown failed: {err:#}"));
                     if err.downcast_ref::<jiji_config::ConfigError>().is_some() {
                         jiji_tui::Ui::say(
                             "Configuration validation failed. Please check your deploy config and try again.",
@@ -238,7 +238,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Server exec failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Server exec failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -254,7 +254,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Server upgrade failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Server upgrade failed: {err:#}"));
                     if err.downcast_ref::<jiji_config::ConfigError>().is_some() {
                         jiji_tui::Ui::say(
                             "Configuration validation failed. Please check your deploy config and try again.",
@@ -277,7 +277,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Network setup failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Network setup failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or configuration error and retry", 1);
                     std::process::exit(1);
                 }
@@ -287,7 +287,7 @@ pub async fn run() {
                     cli.environment.as_deref(),
                     cli.config_file.as_deref(),
                 ) {
-                    jiji_tui::Ui::error(&format!("Network planning failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Network planning failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -299,7 +299,7 @@ pub async fn run() {
                 )
                 .await
                 {
-                    jiji_tui::Ui::error(&format!("Network catalog inspection failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Network catalog inspection failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -312,7 +312,7 @@ pub async fn run() {
                 )
                 .await
                 {
-                    jiji_tui::Ui::error(&format!("Control-plane diagnostics failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Control-plane diagnostics failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -324,7 +324,7 @@ pub async fn run() {
                 )
                 .await
                 {
-                    jiji_tui::Ui::error(&format!("Control-plane compaction failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Control-plane compaction failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -341,7 +341,7 @@ pub async fn run() {
                 )
                 .await
                 {
-                    jiji_tui::Ui::error(&format!("Control-plane backup failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Control-plane backup failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -358,7 +358,7 @@ pub async fn run() {
                 )
                 .await
                 {
-                    jiji_tui::Ui::error(&format!("Control-plane restore failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Control-plane restore failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -376,7 +376,7 @@ pub async fn run() {
                 )
                 .await
                 {
-                    jiji_tui::Ui::error(&format!("Control-plane recovery failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Control-plane recovery failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -398,7 +398,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Registry login failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Registry login failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported registry or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -418,7 +418,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Registry logout failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Registry logout failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported registry or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -433,7 +433,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Registry teardown failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Registry teardown failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported local registry error and retry", 1);
                     std::process::exit(1);
                 }
@@ -450,7 +450,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Proxy restart failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Proxy restart failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -474,7 +474,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Proxy logs failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Proxy logs failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -505,7 +505,7 @@ pub async fn run() {
                     .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Service logs failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Service logs failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -526,7 +526,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Service restart failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Service restart failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -550,7 +550,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Service rollback failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Service rollback failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -575,7 +575,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Service scale failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Service scale failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -598,7 +598,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Service remove failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Service remove failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -614,7 +614,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Service prune failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Service prune failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the reported host or connection error and retry", 1);
                     std::process::exit(1);
                 }
@@ -629,7 +629,7 @@ pub async fn run() {
                     .await
                     {
                         println!();
-                        jiji_tui::Ui::error(&format!("Service cron list failed: {err}"));
+                        jiji_tui::Ui::error(&format!("Service cron list failed: {err:#}"));
                         std::process::exit(1);
                     }
                 }
@@ -643,7 +643,7 @@ pub async fn run() {
                     .await
                     {
                         println!();
-                        jiji_tui::Ui::error(&format!("Service cron status failed: {err}"));
+                        jiji_tui::Ui::error(&format!("Service cron status failed: {err:#}"));
                         std::process::exit(1);
                     }
                 }
@@ -669,7 +669,7 @@ pub async fn run() {
                     .await
                     {
                         println!();
-                        jiji_tui::Ui::error(&format!("Service cron logs failed: {err}"));
+                        jiji_tui::Ui::error(&format!("Service cron logs failed: {err:#}"));
                         std::process::exit(1);
                     }
                 }
@@ -684,7 +684,7 @@ pub async fn run() {
                     .await
                     {
                         println!();
-                        jiji_tui::Ui::error(&format!("Service cron run failed: {err}"));
+                        jiji_tui::Ui::error(&format!("Service cron run failed: {err:#}"));
                         std::process::exit(1);
                     }
                 }
@@ -702,7 +702,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Secrets print failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Secrets print failed: {err:#}"));
                     jiji_tui::Ui::say("Fix the configuration error above and retry", 1);
                     std::process::exit(1);
                 }
@@ -726,7 +726,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Lock acquire failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Lock acquire failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -747,7 +747,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Lock release failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Lock release failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -762,7 +762,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Lock status failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Lock status failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -776,7 +776,7 @@ pub async fn run() {
                 .await
                 {
                     println!();
-                    jiji_tui::Ui::error(&format!("Lock show failed: {err}"));
+                    jiji_tui::Ui::error(&format!("Lock show failed: {err:#}"));
                     std::process::exit(1);
                 }
             }
@@ -806,7 +806,7 @@ pub async fn run() {
             .await
             {
                 println!();
-                jiji_tui::Ui::error(&format!("Audit failed: {err}"));
+                jiji_tui::Ui::error(&format!("Audit failed: {err:#}"));
                 std::process::exit(1);
             }
         }

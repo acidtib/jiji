@@ -132,7 +132,7 @@ async fn discover_candidates(
             .await
             .map_err(|error| {
                 anyhow::anyhow!(
-                    "Agent not reachable on {server_plan_name}: {error}. Run `jiji server setup` first."
+                    "Agent not reachable on {server_plan_name}: {error:#}. Run `jiji server setup` first."
                 )
             })?;
         for (service_name, service) in &config.services {

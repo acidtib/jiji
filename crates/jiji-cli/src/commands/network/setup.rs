@@ -463,39 +463,35 @@ async fn apply_connected(
         .iter()
         .filter(|host| target_names.contains(&host.name))
     {
-        require_root(&host.session).await?;
-        reject_monolithic_generation(&host.session, &slug).await?;
-        ensure_engine_available(&host.session, config.builder.engine).await?;
-        if mesh_current[&host.name] {
-            write_generation_file(
-                &host.session,
-                &format!("{}/address-ranges", network_current(&slug)),
-                "0644",
-                &address_range_marker(plan),
-            )
-            .await?;
-            Ui::say(&format!("{}: mesh address ranges unchanged", host.name), 1);
-            continue;
-        }
-        let migration = inspect_conflicts(
-            &host.session,
-            &host.name,
-            &plan.servers[&host.name],
+        match preflight_host(
+            host,
+            &slug,
+            mesh_current[&host.name],
             plan,
             config.builder.engine,
         )
-        .await?;
-        if let Some(migration) = migration {
-            migrations.insert(host.name.clone(), migration);
-            Ui::say(
-                &format!(
-                    "{}: project bridge will migrate to {}",
-                    host.name, plan.servers[&host.name].container_subnet
-                ),
-                1,
-            );
-        } else {
-            Ui::say(&format!("{}: address ranges are available", host.name), 1);
+        .await
+        {
+            Ok(Some(migration)) => {
+                migrations.insert(host.name.clone(), migration);
+                Ui::say(
+                    &format!(
+                        "{}: project bridge will migrate to {}",
+                        host.name, plan.servers[&host.name].container_subnet
+                    ),
+                    1,
+                );
+            }
+            Ok(None) if mesh_current[&host.name] => {
+                Ui::say(&format!("{}: mesh address ranges unchanged", host.name), 1);
+            }
+            Ok(None) => {
+                Ui::say(&format!("{}: address ranges are available", host.name), 1);
+            }
+            Err(error) => {
+                Ui::result_error(&host.name, &format!("{error:#}"));
+                return Err(error);
+            }
         }
     }
 
@@ -911,17 +907,41 @@ fn is_jiji_managed_interface(name: &str) -> bool {
     name.starts_with("jiji")
 }
 
-async fn inspect_conflicts(
-    session: &SshSession,
-    server_name: &str,
-    server_plan: &ServerPlan,
+async fn preflight_host(
+    host: &ConnectedHost,
+    slug: &str,
+    mesh_current: bool,
     plan: &NetworkPlan,
     engine: ContainerEngine,
 ) -> anyhow::Result<Option<BridgeMigration>> {
+    require_root(&host.session).await?;
+    reject_monolithic_generation(&host.session, slug).await?;
+    ensure_engine_available(&host.session, engine).await?;
+    if mesh_current {
+        write_generation_file(
+            &host.session,
+            &format!("{}/address-ranges", network_current(slug)),
+            "0644",
+            &address_range_marker(plan),
+        )
+        .await?;
+        return Ok(None);
+    }
+    inspect_conflicts(
+        &host.session,
+        &host.name,
+        &plan.servers[&host.name],
+        plan,
+        engine,
+    )
+    .await
+}
+
+fn render_conflict_inspection_command(plan: &NetworkPlan, engine: ContainerEngine) -> String {
     let network_command = BridgeProvisioner::network_inspection_command(engine);
     let network_root = network_dir("");
     let project_identity = project_marker_identity(&plan.project);
-    let command = format!(
+    format!(
         "ip -o -4 route show table all; {network_command}; \
          wg show all listen-port 2>/dev/null | sed 's/^/PORT /' || true; \
          ip -o -4 address show | sed 's/^/ADDR /'; \
@@ -931,13 +951,44 @@ async fn inspect_conflicts(
            read identity management container < \"$range_file\" || continue; \
            if test -z \"$container\"; then container=$management; management=$identity; identity=$owner; fi; \
            test \"$identity\" = \"{project_identity}\" && continue; \
-           printf 'RANGE %s %s %s\\n' \"$identity\" \"$management\" \"$container\"; \
+           printf 'RANGE %s %s %s\\n' \"$owner\" \"$management\" \"$container\"; \
          done"
-    );
+    )
+}
+
+async fn inspect_conflicts(
+    session: &SshSession,
+    server_name: &str,
+    server_plan: &ServerPlan,
+    plan: &NetworkPlan,
+    engine: ContainerEngine,
+) -> anyhow::Result<Option<BridgeMigration>> {
+    let command = render_conflict_inspection_command(plan, engine);
     let result = session.execute(&command).await?;
     ensure_success(session, &command, &result)?;
 
-    for line in result.stdout.lines() {
+    validate_conflict_inspection(&result.stdout, server_name, server_plan, plan)?;
+
+    let bridge = BridgeProvisioner::new(engine, plan, server_plan);
+    let migration = bridge.inspect_migration(session).await?;
+    if migration.is_none() {
+        let command = bridge.render_existing_validation_command();
+        let result = session.execute(&command).await?;
+        ensure_success(session, &command, &result)?;
+    }
+    Ok(migration)
+}
+
+fn validate_conflict_inspection(
+    stdout: &str,
+    server_name: &str,
+    server_plan: &ServerPlan,
+    plan: &NetworkPlan,
+) -> anyhow::Result<()> {
+    let occupied = parse_occupied_cidrs(stdout, server_plan);
+    let suggestion = suggest_free_project_cidrs(&occupied, plan);
+
+    for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("RANGE ") {
             let mut fields = rest.split_whitespace();
             let owner = fields.next().unwrap_or("unknown");
@@ -945,7 +996,7 @@ async fn inspect_conflicts(
                 let Ok(cidr) = value.parse::<Ipv4Cidr>() else {
                     continue;
                 };
-                reject_project_range_overlap(server_name, owner, cidr, plan)?;
+                reject_project_range_overlap(server_name, owner, cidr, plan, suggestion)?;
             }
             continue;
         }
@@ -968,13 +1019,14 @@ async fn inspect_conflicts(
                             "container subnet",
                             &cidr.to_string(),
                             name,
+                            suggestion,
                         )?;
                     }
                     // A non-colliding jiji bridge from another project is the expected,
                     // supported case now -- not a conflict.
                     continue;
                 }
-                reject_overlap(server_name, "container network", cidr, plan)?;
+                reject_overlap(server_name, "container network", cidr, plan, suggestion)?;
             }
             continue;
         }
@@ -991,6 +1043,7 @@ async fn inspect_conflicts(
                         "WireGuard port",
                         &server_plan.wireguard_port.to_string(),
                         iface,
+                        None,
                     )?;
                 } else {
                     anyhow::bail!(
@@ -1019,6 +1072,7 @@ async fn inspect_conflicts(
                                 "WireGuard management address",
                                 &server_plan.management_address.to_string(),
                                 iface,
+                                suggestion,
                             )?;
                         } else {
                             anyhow::bail!(
@@ -1041,17 +1095,167 @@ async fn inspect_conflicts(
         let Ok(cidr) = destination.parse::<Ipv4Cidr>() else {
             continue;
         };
-        reject_overlap(server_name, "host route", cidr, plan)?;
+        reject_overlap(server_name, "host route", cidr, plan, suggestion)?;
     }
 
-    let bridge = BridgeProvisioner::new(engine, plan, server_plan);
-    let migration = bridge.inspect_migration(session).await?;
-    if migration.is_none() {
-        let command = bridge.render_existing_validation_command();
-        let result = session.execute(&command).await?;
-        ensure_success(session, &command, &result)?;
+    Ok(())
+}
+
+fn parse_occupied_cidrs(stdout: &str, server_plan: &ServerPlan) -> Vec<Ipv4Cidr> {
+    let mut occupied = Vec::new();
+    let own_wg = format!(" dev {}", server_plan.wireguard_interface);
+    let own_bridge = format!(" dev {}", server_plan.bridge_interface);
+
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("RANGE ") {
+            for value in rest.split_whitespace().skip(1) {
+                if let Ok(cidr) = value.parse::<Ipv4Cidr>() {
+                    if cidr.prefix() > 0 {
+                        occupied.push(cidr);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("NETWORK ") {
+            let mut fields = rest.split_whitespace();
+            let name = fields.next().unwrap_or_default();
+            for candidate in fields {
+                if let Ok(cidr) = candidate.parse::<Ipv4Cidr>() {
+                    if name == server_plan.bridge_name && cidr == server_plan.container_subnet {
+                        continue;
+                    }
+                    if cidr.prefix() > 0 {
+                        occupied.push(cidr);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if line.starts_with("PORT ") {
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("ADDR ") {
+            let mut fields = rest.split_whitespace();
+            let _index = fields.next();
+            let iface = fields.next().unwrap_or_default();
+            let is_inet = fields.next() == Some("inet");
+            let address = fields.next().unwrap_or_default();
+            if is_inet
+                && iface != server_plan.wireguard_interface
+                && iface != server_plan.bridge_interface
+            {
+                if let Some(cidr) = parse_interface_address_cidr(address) {
+                    occupied.push(cidr);
+                }
+            }
+            continue;
+        }
+
+        if line.contains(&own_wg) || line.contains(&own_bridge) {
+            continue;
+        }
+        let Some(destination) = line.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(cidr) = destination.parse::<Ipv4Cidr>() {
+            if cidr.prefix() > 0 {
+                occupied.push(cidr);
+            }
+        }
     }
-    Ok(migration)
+
+    occupied
+}
+
+fn parse_interface_address_cidr(value: &str) -> Option<Ipv4Cidr> {
+    let (addr, prefix) = value.split_once('/')?;
+    let addr = addr.parse::<std::net::Ipv4Addr>().ok()?;
+    let prefix = prefix.parse::<u8>().ok()?;
+    if prefix == 0 || prefix > 32 {
+        return None;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    let network = std::net::Ipv4Addr::from(u32::from(addr) & mask);
+    Ipv4Cidr::new(network, prefix).ok()
+}
+
+fn suggest_free_project_cidrs(
+    occupied: &[Ipv4Cidr],
+    plan: &NetworkPlan,
+) -> Option<(Ipv4Cidr, Ipv4Cidr)> {
+    let [management_first, management_second] = jiji_core::DEFAULT_MANAGEMENT_POOL_PREFIX;
+    let [container_first, container_base] = jiji_core::DEFAULT_CONTAINER_POOL_PREFIX;
+
+    let plan_octets = plan.container_cidr.network().octets();
+    let base_slot = if plan_octets[0] == container_first
+        && plan_octets[1] >= container_base
+        && plan_octets[1] < container_base.saturating_add(64)
+    {
+        plan_octets[1] - container_base
+    } else {
+        let (_, default_container) = jiji_network::project_cidrs(&plan.project);
+        default_container
+            .parse::<Ipv4Cidr>()
+            .ok()
+            .map(|cidr| cidr.network().octets()[1].saturating_sub(container_base))
+            .unwrap_or(0)
+    };
+    let start_slot = (base_slot + 1) % 64;
+
+    let overlaps_occupied =
+        |candidate: Ipv4Cidr| occupied.iter().any(|cidr| cidr.overlaps(candidate));
+
+    // Prefer a paired default slot (198.18.<slot>.0/24 + 100.<64+slot>.0.0/16).
+    for offset in 0..64u8 {
+        let slot = (start_slot + offset) % 64;
+        let management = Ipv4Cidr::new(
+            std::net::Ipv4Addr::new(management_first, management_second, slot, 0),
+            24,
+        )
+        .ok()?;
+        let container = Ipv4Cidr::new(
+            std::net::Ipv4Addr::new(container_first, container_base + slot, 0, 0),
+            16,
+        )
+        .ok()?;
+        if !overlaps_occupied(management) && !overlaps_occupied(container) {
+            return Some((management, container));
+        }
+    }
+
+    // Fall back to any free container /16 paired with any free management /24 in 198.18.0.0/16.
+    let container = (0..64u8).find_map(|offset| {
+        let slot = (start_slot + offset) % 64;
+        let candidate = Ipv4Cidr::new(
+            std::net::Ipv4Addr::new(container_first, container_base + slot, 0, 0),
+            16,
+        )
+        .ok()?;
+        (!overlaps_occupied(candidate)).then_some(candidate)
+    })?;
+    let management = (0..=255u8).find_map(|offset| {
+        let third = start_slot.wrapping_add(offset);
+        let candidate = Ipv4Cidr::new(
+            std::net::Ipv4Addr::new(management_first, management_second, third, 0),
+            24,
+        )
+        .ok()?;
+        (!overlaps_occupied(candidate)).then_some(candidate)
+    })?;
+    Some((management, container))
+}
+
+fn format_cidr_suggestion(suggestion: Option<(Ipv4Cidr, Ipv4Cidr)>) -> String {
+    match suggestion {
+        Some((management, container)) => format!(
+            " (for example, `management_cidr: {management}` and `container_cidr: {container}`)"
+        ),
+        None => String::new(),
+    }
 }
 
 fn reject_project_range_overlap(
@@ -1059,10 +1263,12 @@ fn reject_project_range_overlap(
     owner: &str,
     existing: Ipv4Cidr,
     plan: &NetworkPlan,
+    suggestion: Option<(Ipv4Cidr, Ipv4Cidr)>,
 ) -> anyhow::Result<()> {
     if existing.overlaps(plan.management_cidr) || existing.overlaps(plan.container_cidr) {
+        let example = format_cidr_suggestion(suggestion);
         anyhow::bail!(
-            "Server '{server_name}' has another jiji project ('{owner}') reserving '{existing}', which overlaps this project's planned management range '{}' or container range '{}'. Set explicit non-overlapping `network.management_cidr` and `network.container_cidr` values in jiji.yml, then retry.",
+            "Server '{server_name}' has another jiji project ('{owner}') reserving '{existing}', which overlaps this project's planned management range '{}' or container range '{}'. Set explicit non-overlapping `network.management_cidr` and `network.container_cidr` values in jiji.yml{example}, then retry.",
             plan.management_cidr,
             plan.container_cidr
         );
@@ -1080,9 +1286,11 @@ fn reject_jiji_collision(
     what: &str,
     value: &str,
     other_interface_or_network: &str,
+    suggestion: Option<(Ipv4Cidr, Ipv4Cidr)>,
 ) -> anyhow::Result<()> {
+    let example = format_cidr_suggestion(suggestion);
     anyhow::bail!(
-        "Server '{server_name}' already has a jiji-managed resource ('{other_interface_or_network}') using {what} '{value}', which this project also needs. This is a collision between two independent jiji projects on the same host. Set distinct `network.container_cidr` and `network.management_cidr` values for one project in jiji.yml, then retry."
+        "Server '{server_name}' already has a jiji-managed resource ('{other_interface_or_network}') using {what} '{value}', which this project also needs. This is a collision between two independent jiji projects on the same host. Set distinct `network.container_cidr` and `network.management_cidr` values for one project in jiji.yml{example}, then retry."
     );
 }
 
@@ -1091,10 +1299,12 @@ fn reject_overlap(
     source: &str,
     existing: Ipv4Cidr,
     plan: &NetworkPlan,
+    suggestion: Option<(Ipv4Cidr, Ipv4Cidr)>,
 ) -> anyhow::Result<()> {
     if existing.overlaps(plan.management_cidr) || existing.overlaps(plan.container_cidr) {
+        let example = format_cidr_suggestion(suggestion);
         anyhow::bail!(
-            "Server '{server_name}' has an existing {source} '{existing}' that overlaps jiji's management range '{}' or container range '{}'. Change the jiji network CIDRs or remove the conflicting route, then retry.",
+            "Server '{server_name}' has an existing {source} '{existing}' that overlaps jiji's management range '{}' or container range '{}'. Change the jiji network CIDRs{example} or remove the conflicting route, then retry.",
             plan.management_cidr,
             plan.container_cidr
         );
@@ -2089,16 +2299,18 @@ services:
     #[test]
     fn conflict_check_rejects_either_planned_range() {
         let plan = plan();
-        assert!(reject_overlap("app", "route", plan.management_cidr, &plan).is_err());
-        assert!(reject_overlap("app", "route", plan.container_cidr, &plan).is_err());
-        assert!(reject_overlap("app", "route", "10.10.0.0/16".parse().unwrap(), &plan).is_ok());
+        assert!(reject_overlap("app", "route", plan.management_cidr, &plan, None).is_err());
+        assert!(reject_overlap("app", "route", plan.container_cidr, &plan, None).is_err());
+        assert!(
+            reject_overlap("app", "route", "10.10.0.0/16".parse().unwrap(), &plan, None).is_ok()
+        );
     }
 
     #[test]
     fn project_range_marker_rejects_overlap_before_server_subnets_collide() {
         let plan = plan();
         let error =
-            reject_project_range_overlap("app", "other-project", plan.container_cidr, &plan)
+            reject_project_range_overlap("app", "other-project", plan.container_cidr, &plan, None)
                 .unwrap_err();
         assert!(error.to_string().contains("other-project"));
         assert!(error.to_string().contains("network.container_cidr"));
@@ -2107,7 +2319,96 @@ services:
             "other-project",
             "10.10.0.0/16".parse().unwrap(),
             &plan,
+            None,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn conflict_inspection_reports_owner_slug_and_suggests_free_cidrs() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+project: hltb
+builder:
+  engine: docker
+servers:
+  otro-01:
+    host: 203.0.113.10
+services: {}
+ssh:
+  user: root
+"#,
+        )
+        .unwrap();
+        let plan = NetworkPlanner::new().plan(&config).unwrap();
+        let stdout = "\
+RANGE prothean-11111111 198.18.0.0/24 100.64.0.0/16
+RANGE revisa-cloud-22222222 198.18.75.0/24 100.75.0.0/16
+RANGE agent3540-33333333 198.18.19.0/24 100.83.0.0/16
+RANGE bloodlineranks-44444444 198.18.59.0/24 100.123.0.0/16
+";
+        let error =
+            validate_conflict_inspection(stdout, "otro-01", &plan.servers["otro-01"], &plan)
+                .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("revisa-cloud-22222222"),
+            "error: {message}"
+        );
+        assert!(message.contains("100.75.0.0/16"), "error: {message}");
+        assert!(
+            message.contains("management_cidr: 198.18.12.0/24"),
+            "error: {message}"
+        );
+        assert!(
+            message.contains("container_cidr: 100.76.0.0/16"),
+            "error: {message}"
+        );
+    }
+
+    #[test]
+    fn suggest_free_project_cidrs_skips_occupied_routes_and_networks() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+project: hltb
+builder:
+  engine: docker
+servers:
+  otro-01:
+    host: 203.0.113.10
+services: {}
+ssh:
+  user: root
+"#,
+        )
+        .unwrap();
+        let plan = NetworkPlanner::new().plan(&config).unwrap();
+        let stdout = "\
+100.76.0.0/16 dev eth0 proto kernel scope link
+NETWORK other-net 198.18.13.0/24
+RANGE revisa-cloud-22222222 198.18.75.0/24 100.75.0.0/16
+";
+        let occupied = parse_occupied_cidrs(stdout, &plan.servers["otro-01"]);
+        let (management, container) = suggest_free_project_cidrs(&occupied, &plan).unwrap();
+        assert_eq!(management.to_string(), "198.18.14.0/24");
+        assert_eq!(container.to_string(), "100.78.0.0/16");
+
+        let all_container_slots: Vec<Ipv4Cidr> = (0..64u8)
+            .map(|slot| format!("100.{}.0.0/16", 64 + slot).parse().unwrap())
+            .collect();
+        assert!(suggest_free_project_cidrs(&all_container_slots, &plan).is_none());
+    }
+
+    #[test]
+    fn conflict_inspection_command_prints_owner_slug_and_filters_by_identity() {
+        let plan = plan();
+        let command = render_conflict_inspection_command(&plan, ContainerEngine::Docker);
+        let identity = project_marker_identity(&plan.project);
+        assert!(command.contains(&format!("test \"$identity\" = \"{identity}\" && continue;")));
+        assert!(
+            command
+                .contains("printf 'RANGE %s %s %s\\n' \"$owner\" \"$management\" \"$container\";"),
+            "command: {command}"
+        );
     }
 }
